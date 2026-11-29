@@ -1,0 +1,8 @@
+# Keep this at the top level, before any [tables].
+default_permissions = "protected-project"
+
+[permissions.protected-project]
+extends = ":workspace"
+
+[permissions.protected-project.filesystem.":workspace_roots"]
+"data" = "deny"
