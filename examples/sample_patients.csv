@@ -1,0 +1,6 @@
+has_known_primary,primary_size,has_dist_met,dist_met_path_confirmed,slnb_performed_success,slnb_pos,deep_penetration,image_ln_pos
+true,1.5,false,false,false,-1,false,false
+true,3.2,false,false,true,0,false,false
+true,2.0,true,true,false,-1,false,false
+true,2.0,false,true,false,-1,false,false
+true,2.0,false,false,true,1,false,false

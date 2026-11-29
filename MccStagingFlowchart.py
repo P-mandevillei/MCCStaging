@@ -7,9 +7,13 @@ class Stage:
   def set(self, path: bool, stage: str):
     if not isinstance(path, bool):
       raise ValueError(f"path should be a boolean (true for pathological stage, false for clinical stage), but you supplied {path}")
-    self.__path = path
     if stage not in ["I", "IIA", "IIB", "III", "IIIA", "IIIB", "IV"]:
       raise ValueError(f"stage should be one of I, IIA, IIB, III, IV, but you supplied {stage}")
+    if ((not path) and (stage in ["IIIA", "IIIB"])):
+      raise ValueError(f"There is no Clinical Stage {stage}; did you mean Clinical Stage III?")
+    if (path and (stage == "III")):
+      raise ValueError(f"There is no Pathological Stage III; did you mean Clinical Stage III?")
+    self.__path = path
     self.__stage = stage
     return self
   def __str__(self) -> str:

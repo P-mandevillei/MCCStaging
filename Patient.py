@@ -144,9 +144,9 @@ class Patient:
   """)
     if (self.has_known_primary.is_no() or self.has_known_primary.is_unknown()) and (not self.primary_size.is_na()):
       res = False
-      problems.append(f"""If unknown primary, primary size should not be NA.
+      problems.append(f"""If unknown primary, primary size should not be UNKNOWN or NA.
   -- has_known_primary = {str(self.has_known_primary)} | expected: NO or UNKNOWN
-  -- primary_size = {str(self.primary_size)} | expected: NA
+  -- primary_size = {str(self.primary_size)} | expected: UNKNOWN or NA
   """)
 
-    return res, "\n".join([f"{i}. {msg}" for i, msg in enumerate(problems)])
+    return res, "\n".join([f"{i+1}. {msg}" for i, msg in enumerate(problems)])
