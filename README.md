@@ -29,7 +29,7 @@ Drag the borders to resize them, or drag a pane title to move or float it.
 Close a pane with its × button and restore it from **Panes** on the toolbar.
 **Panes → Reset layout** restores all three to their original positions.
 
-1. **Import CSV.** Each source column has a datatype dropdown directly below
+1. **File → Import source CSV.** Each source column has a datatype dropdown directly below
    its name in the table header. Choose Auto, Text, Number, Integer or Boolean
    while viewing the data. The selectors follow column resizing and scrolling.
    Click a column name to sort, or drag it onto a Patient field. Auto infers
@@ -54,7 +54,7 @@ Close a pane with its × button and restore it from **Panes** on the toolbar.
    original staging chart with its actual visited route and final stage
    highlighted in pink. Use Fit chart, +/−, Ctrl+wheel and drag to inspect it.
    All computed node values and Patient values appear beside the chart.
-5. **Export CSV.** Choose staging only or detailed results. Changing a mapping,
+5. **File → Results → Export staging only / Export detailed results.** Changing a mapping,
    datatype, row-hiding setting or input CSV invalidates results; run again
    before exporting.
 
@@ -72,6 +72,69 @@ installed. Staging snippets assign `results`; inspect them with
 write the requested CSV. Cancelled runs include the interruption boundary for
 replay. Source cell values are not embedded in commands; replay reads the source
 file again, so keep the input file unchanged to reproduce the same results.
+
+## Reusing settings and results
+
+The **File** menu groups all transfers without adding controls to the panes:
+
+- **Datatypes → Import / Export:** JSON mapping column names to Auto, Text,
+  Number, Integer or Boolean. Import matches names, ignores absent columns, and
+  uses Auto for source columns absent from the settings file. A profile loaded
+  before a source CSV is applied when that CSV is opened.
+- **Mapping rules → Import / Export:** editable `.py` files. Simple files contain
+  `MAPPINGS = {"primary_size": "col['size']", ...}` and an optional
+  `STATUS_MAPPING = {"true": 1, "false": 0, "missing": -1}`. Missing Patient fields
+  default to UNKNOWN. Expressions referencing columns absent from the source CSV
+  are replaced with `status.UNKNOWN`, with a report in Run output.
+- **Results → Import CSV:** accepts either export format, including partial files.
+  Missing diagnostic columns remain empty/UNKNOWN; available Patient and node
+  values are retained. Charts require all 14 node values. Results can be reviewed
+  and exported without loading a source CSV. With a source CSV, explicit
+  `source_row` values link results to their original rows; staging-only files
+  link by row order when row counts match. Incompatible files remain separate
+  from the source table. Invalid files leave the current results/settings intact.
+
+See Run output for copyable Python commands and missing-column reports.
+
+## Full Python mapping scripts
+
+Mapping `.py` files may also define functions, helpers, loops, conditionals and
+Python standard-library imports. No third-party dependencies are supported.
+Define functions named after Patient fields, each taking `row`:
+
+```python
+import math
+
+def primary_size(row):
+    value = row['primary_size']
+    if is_missing(value):
+        return status.UNKNOWN
+    number = float(value)
+    return number if math.isfinite(number) else status.UNKNOWN
+
+def has_known_primary(row):
+    return row['has_known_primary']
+```
+
+`row` contains the values converted by the table's datatype selectors. Absent
+columns behave like empty cells. `status`, `is_missing`, `is_int`, `is_number`,
+`is_text` and `is_bool` are available without
+imports. Helpers and field functions may reference each other. Each field
+function handles missing input independently, using the selected missing-value
+conversion (UNKNOWN by default).
+
+For shared logic, define `map_patient(row)` returning a dictionary of Patient
+field names and computed values. Named field functions, if also defined, override
+those returned values. If an empty value interrupts `map_patient` before it
+returns, its fields default to UNKNOWN; use `is_missing` guards or separate field
+functions to isolate missing-value handling. Other Python exceptions are reported
+per source row. Scripts execute local Python during previews and staging; they
+are not an isolation sandbox.
+
+The mapping pane shows the active script and its computed field values. **View
+script** displays the source; **Clear mappings** returns to expression editing.
+Export preserves the complete Python source and current status conversions.
+An example combining both function styles is in `examples/mapping_rules.py`.
 
 ## Expressions and status values
 
@@ -102,7 +165,8 @@ not remapped:
 | `status.UNSET` | -3 |
 
 Supported syntax includes arithmetic, comparisons, `and/or/not`, membership and
-Python conditional expressions. Helpers: `is_missing`, `int`, `float`, `str`,
+Python conditional expressions. Helpers: `is_missing`, `is_int`, `is_number`,
+`is_text`, `is_bool`, `int`, `float`, `str`,
 `bool`, `abs`, `min`, `max`, `round`. Empty cells (including whitespace) and
 operations requiring their values, such as `int(size)` or a condition on `size`,
 use the missing-value mapping, which defaults to `status.UNKNOWN`. Unmapped
@@ -120,6 +184,33 @@ Patient validation remains authoritative. For example, mapping known positive
 SLNB results also requires a matching `slnb_performed_success`; an unknown primary
 requires `primary_size = status.NA`. The workbench does not infer additional
 clinical facts from incomplete mappings.
+
+### Checking whether a value can be cast
+
+These predicates are available in field expressions and full Python scripts
+without imports. They check convertibility, rather than the current Python type,
+and follow the table datatype selectors:
+
+| Helper | Returns True for | Returns False for |
+| --- | --- | --- |
+| `is_int(value)` | Whole numbers such as `2`, `"2"`, `"2.0"`, `"1e3"` | `"2.34"`, `"hello"`, infinity |
+| `is_number(value)` | Finite numbers such as `2.34`, `"2.34"`, `"-2e3"` | `"hello"`, `"NaN"`, infinity |
+| `is_text(value)` | Nonmissing values that can be stringified, including `"hello"` and `2.34` | Empty or invalid cells |
+| `is_bool(value)` | Booleans and true/false, yes/no, 1/0 tokens (including `"1.0"` / `"0.0"`), ignoring case and surrounding whitespace | `"hello"`, `2`, arbitrary truthy strings |
+
+All four return False for empty/whitespace cells, None, missing values and datatype
+errors. They return booleans without raising conversion errors. Use them to guard
+casts, for example:
+
+```python
+float(col['size']) if is_number(col['size']) else status.UNKNOWN
+int(float(col['count'])) if is_int(col['count']) else status.UNKNOWN
+```
+
+The checks accept the app's casting rules: `is_int("2.0")` is True, so use
+`int(float(value))` to convert that representation in Python. `is_bool` recognizes
+meaningful Boolean tokens; Python's built-in `bool("false")` remains True because
+the string is nonempty.
 
 ## Export format
 

@@ -9,13 +9,91 @@ import pandas as pd
 
 from Patient import PatientStatus
 from mcc_ui.engine import (
-    PATIENT_FIELDS, Expression, InvalidValue, StatusMapping, column_expression,
+    PATIENT_FIELDS, Expression, InvalidValue, MappingProgram, StatusMapping, column_expression,
     compile_mappings, convert_column, decision_trace, export_frame,
-    patient_from_row, read_csv, stage_rows,
+    is_bool, is_int, is_number, is_text, patient_from_row, read_csv, stage_rows,
 )
 
 
+class DatatypeHelperTests(unittest.TestCase):
+    def test_castability_not_existing_python_type(self):
+        # Expected results are Integer, Number, Text, Boolean, respectively.
+        cases = [
+            ("2.34", (False, True, True, False)),
+            ("2", (True, True, True, False)),
+            ("2.0", (True, True, True, False)),
+            (" -2e3 ", (True, True, True, False)),
+            (" 1.0 ", (True, True, True, True)),
+            (2.34, (False, True, True, False)),
+            (2, (True, True, True, False)),
+            (True, (True, True, True, True)),
+            (False, (True, True, True, True)),
+            (0, (True, True, True, True)),
+            ("FALSE", (False, False, True, True)),
+            (" yes ", (False, False, True, True)),
+            ("hello", (False, False, True, False)),
+            ("NaN", (False, False, True, False)),
+            (float("inf"), (False, False, True, False)),
+            (None, (False, False, False, False)),
+            (pd.NA, (False, False, False, False)),
+            (float("nan"), (False, False, False, False)),
+            ("", (False, False, False, False)),
+            ("  ", (False, False, False, False)),
+            (InvalidValue("bad conversion"), (False, False, False, False)),
+        ]
+        for value, expected in cases:
+            with self.subTest(value=repr(value)):
+                actual = tuple(helper(value) for helper in (is_int, is_number, is_text, is_bool))
+                self.assertEqual(actual, expected)
+                self.assertTrue(all(type(result) is bool for result in actual))
+
+    def test_conversion_failures_return_false(self):
+        class Uncastable:
+            def __float__(self):
+                raise RuntimeError("cannot convert")
+            def __str__(self):
+                raise RuntimeError("cannot stringify")
+        for helper in (is_int, is_number, is_text, is_bool):
+            self.assertFalse(helper(Uncastable()))
+
+    def test_helpers_in_expressions_guard_empty_and_invalid_values(self):
+        for value in ("2.34", "bad", "", None, pd.NA, InvalidValue("bad column")):
+            row = {"size": value}
+            guarded = Expression("float(size) if is_number(size) else status.UNKNOWN", ("size",))
+            self.assertEqual(guarded.evaluate(row), 2.34 if isinstance(value, str) and value == "2.34" else -1)
+        for source in ("size", "bool(size)", "str(size)", "size == 2", "size + 1"):
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "bad column"):
+                Expression(source, ("size",)).evaluate({"size": InvalidValue("bad column")})
+        self.assertTrue(Expression("is_number(col['is_number'])", ("is_number",)).evaluate({"is_number": "2.34"}))
+
+    def test_helpers_available_in_full_python_scripts(self):
+        source = '''def primary_size(row):
+    value = row["size"]
+    return float(value) if is_number(value) else status.UNKNOWN
+def has_dist_met(row):
+    return is_int(row["size"]) and is_text(row["size"]) and is_bool(row["flag"])
+'''
+        program = MappingProgram(source)
+        patient, errors = program.patient({"size": "2.34", "flag": "yes"}, StatusMapping())
+        self.assertFalse(errors)
+        self.assertEqual(patient.primary_size(), 2.34)
+        self.assertTrue(patient.has_dist_met.is_no())
+        patient, errors = program.patient({"size": InvalidValue("bad column")}, StatusMapping())
+        self.assertFalse(errors)
+        self.assertTrue(patient.primary_size.is_unknown())
+        self.assertTrue(patient.has_dist_met.is_no())
+
+
 class MappingTests(unittest.TestCase):
+    def test_cast_helpers_agree_with_column_datatypes(self):
+        values = pd.Series(["2.34", "2.0", "yes", "FALSE", "hello", "", pd.NA], name="value", dtype=object)
+        for helper, datatype in ((is_int, "Integer"), (is_number, "Number"), (is_text, "Text"), (is_bool, "Boolean")):
+            converted = convert_column(values, datatype)
+            for source, result in zip(values, converted):
+                with self.subTest(datatype=datatype, value=repr(source)):
+                    expected = not isinstance(result, InvalidValue) and not pd.isna(result)
+                    self.assertEqual(helper(source), expected)
+
     def test_datatypes_preserve_missing_and_mark_invalid_cells(self):
         source = pd.Series(["1", "2.5", "bad", pd.NA, ""], name="size")
         numbers = convert_column(source, "Number")
@@ -183,6 +261,37 @@ class StagingTests(unittest.TestCase):
         exported = export_frame(results, detailed=True)
         self.assertEqual(exported.has_dist_met.tolist(), [-1, -1, 0])
         self.assertEqual(exported.primary_size.tolist(), [-1, -1, 3])
+
+    def test_complex_python_rules_stdlib_helpers_and_missing_columns(self):
+        script = '''import math
+def square_root(value):
+    return math.sqrt(float(value))
+def map_patient(row):
+    values = {}
+    for field in ("has_known_primary", "has_dist_met"):
+        values[field] = row[field]
+    return values
+def has_known_primary(row):
+    return True
+def primary_size(row):
+    return square_root(row["size"])
+def has_dist_met(row):
+    return bool(row["missing column"])
+'''
+        results = stage_rows(pd.DataFrame({"size": [4, 9, pd.NA]}), {}, script=script)
+        self.assertEqual([r.outcome for r in results], ["OK", "OK", "OK"])
+        self.assertEqual([r.patient.primary_size() for r in results], [2, 3, -1])
+        self.assertTrue(all(r.patient.has_dist_met.is_unknown() for r in results))
+        self.assertEqual([r.stage_number for r in results], ["I", "IIA", "I"])
+
+    def test_complex_script_errors_are_reported_without_external_dependencies(self):
+        with self.assertRaisesRegex(ValueError, "standard-library"):
+            MappingProgram("import pandas\ndef primary_size(row):\n    return 2\n")
+        frame = pd.DataFrame({"size": [1, 2]})
+        script = "def has_known_primary(row):\n    return True\ndef primary_size(row):\n    return int('bad')\n"
+        results = stage_rows(frame, {}, script=script)
+        self.assertTrue(all(r.outcome == "ERROR" for r in results))
+        self.assertIn("primary_size: ValueError", results[0].error)
 
     def test_stage_api_exception_is_reported_and_retains_nodes(self):
         frame = pd.DataFrame({"positive": [1]})

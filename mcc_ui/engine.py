@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import ast
+import builtins
 from dataclasses import dataclass, field
 import inspect
 import math
 import numbers
+import sys
+import types
 from typing import Callable
+import weakref
 
 import numpy as np
 import pandas as pd
@@ -73,6 +77,79 @@ class InvalidValue:
     message: str
 
 
+class _InvalidCell(InvalidValue):
+    def _undefined(self, *args):
+        raise ValueError(self.message)
+
+    # Predicates may inspect an invalid cell, but actually using its value must
+    # retain the original conversion error rather than treating it as truthy.
+    __bool__ = __int__ = __float__ = __index__ = __str__ = _undefined
+    __iter__ = __abs__ = __round__ = __neg__ = __pos__ = _undefined
+    __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = _undefined
+    __add__ = __radd__ = __sub__ = __rsub__ = _undefined
+    __mul__ = __rmul__ = __truediv__ = __rtruediv__ = _undefined
+    __floordiv__ = __rfloordiv__ = __mod__ = __rmod__ = _undefined
+
+
+def _cast_datatype(value, datatype):
+    """Scalar casting shared by the table conversions and mapping predicates."""
+    if datatype == "Text":
+        return str(value)
+    if datatype == "Boolean":
+        token = str(value).strip().lower()
+        if token in ("true", "yes", "1", "1.0"):
+            return True
+        if token in ("false", "no", "0", "0.0"):
+            return False
+        raise ValueError("expected true/false, yes/no or 1/0")
+    if datatype not in ("Number", "Integer"):
+        raise ValueError(f"Unknown scalar datatype: {datatype}")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("expected a finite number")
+    if datatype == "Integer":
+        if not number.is_integer():
+            raise ValueError("expected a whole number")
+        return int(number)
+    return number
+
+
+def _can_cast(value, datatype):
+    try:
+        if isinstance(value, InvalidValue) or is_missing(value):
+            return False
+        _cast_datatype(value, datatype)
+        return True
+    except Exception:
+        return False
+
+
+def is_int(value) -> bool:
+    """Whether a nonmissing value casts to a finite integer without truncation."""
+    return _can_cast(value, "Integer")
+
+
+def is_number(value) -> bool:
+    """Whether a nonmissing value casts to a finite number."""
+    return _can_cast(value, "Number")
+
+
+def is_text(value) -> bool:
+    """Whether a nonmissing value can be converted to text, including numbers."""
+    return _can_cast(value, "Text")
+
+
+def is_bool(value) -> bool:
+    """Whether a value is true/false, yes/no or 1/0, ignoring case/whitespace."""
+    return _can_cast(value, "Boolean")
+
+
+def _mapping_value(value):
+    if isinstance(value, InvalidValue):
+        return _InvalidCell(value.message)
+    return _MISSING_CELL if is_missing(value) else value
+
+
 def convert_column(series: pd.Series, datatype: str) -> pd.Series:
     """Keep invalid cells as explicit errors, so other rows can still stage."""
     if datatype not in DATATYPES:
@@ -90,23 +167,7 @@ def convert_column(series: pd.Series, datatype: str) -> pd.Series:
         if is_missing(value):
             return pd.NA
         try:
-            if datatype == "Text":
-                return str(value)
-            if datatype == "Boolean":
-                token = str(value).strip().lower()
-                if token in ("true", "yes", "1", "1.0"):
-                    return True
-                if token in ("false", "no", "0", "0.0"):
-                    return False
-                raise ValueError("expected true/false, yes/no or 1/0")
-            number = float(value)
-            if not math.isfinite(number):
-                raise ValueError("expected a finite number")
-            if datatype == "Integer":
-                if not number.is_integer():
-                    raise ValueError("expected a whole number")
-                return int(number)
-            return number
+            return _cast_datatype(value, datatype)
         except (ValueError, TypeError, OverflowError) as exc:
             return InvalidValue(f"Column {series.name!r}: {value!r} is not {datatype.lower()} ({exc})")
 
@@ -128,6 +189,8 @@ class StatusMapping:
     missing: int = PatientStatus.UNKNOWN
 
     def normalize(self, value) -> PatientStatus:
+        if isinstance(value, InvalidValue):
+            raise ValueError(value.message)
         if is_missing(value):
             code = self.missing
         elif isinstance(value, (bool, np.bool_)):
@@ -144,7 +207,8 @@ class StatusMapping:
         return PatientStatus(code)
 
 
-HELPERS = {"is_missing": is_missing, "int": int, "float": float, "str": str,
+HELPERS = {"is_missing": is_missing, "is_int": is_int, "is_number": is_number,
+           "is_text": is_text, "is_bool": is_bool, "int": int, "float": float, "str": str,
            "bool": bool, "abs": abs, "min": min, "max": max, "round": round}
 RESERVED = set(HELPERS) | {"status", "col"}
 ALLOWED_AST = (
@@ -191,17 +255,16 @@ class Expression:
         self.code = compile(tree, "<patient mapping>", "eval")
 
     def evaluate(self, row: pd.Series):
-        for column in self.dependencies:
-            if isinstance(row[column], InvalidValue):
-                raise ValueError(row[column].message)
         # Missing values propagate only when actually used. Explicit is_missing
         # guards and short-circuit branches still get to supply their own result.
-        columns = {c: _MISSING_CELL if is_missing(row[c]) else row[c] for c in self.dependencies}
+        columns = {c: _mapping_value(row[c]) for c in self.dependencies}
         environment = {c: value for c, value in columns.items() if c.isidentifier() and c not in RESERVED}
         environment.update(HELPERS, col=columns, status=PatientStatus)
         try:
             with np.errstate(divide="raise", invalid="raise", over="raise"):
                 value = eval(self.code, {"__builtins__": {}}, environment)
+            if isinstance(value, InvalidValue):
+                raise ValueError(value.message)
             return pd.NA if isinstance(value, _MissingCell) else value
         except _MissingCellError:
             return pd.NA
@@ -237,6 +300,89 @@ def patient_from_row(row: pd.Series, expressions: dict[str, Expression],
     return Patient(**values), errors
 
 
+def validate_script(source):
+    tree = ast.parse(source, filename="<mapping rules>")
+    for node in ast.walk(tree):
+        modules = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
+                   else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
+        if isinstance(node, ast.ImportFrom) and node.level:
+            raise ValueError("Mapping scripts cannot use relative imports.")
+        for module in modules:
+            if module.split(".", 1)[0] not in sys.stdlib_module_names:
+                raise ValueError(f"Only Python standard-library imports are supported: {module!r}.")
+    functions = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+    if not functions.intersection({"map_patient", *PATIENT_FIELDS}):
+        raise ValueError("Define map_patient(row), or functions named after Patient fields, such as primary_size(row).")
+    return tree
+
+
+class ScriptRow(dict):
+    """Expose ordinary column values and treat absent columns as empty cells."""
+
+    def __getitem__(self, name):
+        return super().get(name, _MISSING_CELL)
+
+    def get(self, name, default=_MISSING_CELL):
+        return self[name] if name in self else default
+
+
+class MappingProgram:
+    def __init__(self, source):
+        tree = validate_script(source)
+
+        def import_standard(name, globals=None, locals=None, fromlist=(), level=0):
+            if level or name.split(".", 1)[0] not in sys.stdlib_module_names:
+                raise ImportError(f"Only Python standard-library imports are supported: {name!r}.")
+            return builtins.__import__(name, globals, locals, fromlist, level)
+
+        # A real module namespace supports stdlib decorators such as dataclass,
+        # including postponed annotations, while each preview/run stays separate.
+        module_name = f"_mcc_mapping_{id(self)}"
+        module = types.ModuleType(module_name)
+        self.namespace = module.__dict__
+        self.namespace.update(HELPERS, __builtins__=dict(vars(builtins), __import__=import_standard),
+                              status=PatientStatus)
+        sys.modules[module_name] = module
+        self._cleanup = weakref.finalize(self, sys.modules.pop, module_name, None)
+        exec(compile(tree, "<mapping rules>", "exec"), self.namespace)
+        for name in ("map_patient", *PATIENT_FIELDS):
+            if name in self.namespace and not callable(self.namespace[name]):
+                raise ValueError(f"{name} must be a function accepting row.")
+
+    def patient(self, row, status_mapping):
+        context = ScriptRow({name: _mapping_value(value) for name, value in row.items()})
+        values = {name: PatientStatus(PatientStatus.UNKNOWN) for name in PATIENT_FIELDS}
+        errors = []
+        callback = self.namespace.get("map_patient")
+        if callback:
+            try:
+                returned = callback(context)
+                if not isinstance(returned, dict):
+                    raise ValueError("map_patient(row) must return a dictionary of Patient fields and values.")
+                for name, value in returned.items():
+                    if name not in values:
+                        errors.append(f"Unknown Patient field returned by map_patient: {name!r}")
+                    else:
+                        try:
+                            values[name] = status_mapping.normalize(value)
+                        except Exception as exc:
+                            errors.append(f"{name}: {exc}")
+            except _MissingCellError:
+                pass
+            except Exception as exc:
+                errors.append(f"map_patient: {type(exc).__name__}: {exc}")
+        for name in PATIENT_FIELDS:
+            callback = self.namespace.get(name)
+            if callback:
+                try:
+                    values[name] = status_mapping.normalize(callback(context))
+                except _MissingCellError:
+                    values[name] = status_mapping.normalize(None)
+                except Exception as exc:
+                    errors.append(f"{name}: {type(exc).__name__}: {exc}")
+        return Patient(**values), errors
+
+
 def decision_trace(nodes: list[bool]) -> tuple[list[int], str]:
     """Follow only visited branches of the existing stage() implementation."""
     transitions = {
@@ -262,7 +408,7 @@ class RowResult:
     stage_number: str = ""
     outcome: str = "ERROR"
     error: str = ""
-    nodes: list[bool] | None = None
+    nodes: list[bool | None] | None = None
     visited: list[int] = field(default_factory=list)
     terminal: str = ""
 
@@ -270,8 +416,15 @@ class RowResult:
 def stage_rows(frame: pd.DataFrame, mappings: dict[str, str], status_mapping=StatusMapping(),
                excluded: set[int] | None = None,
                progress: Callable[[int, int], None] | None = None,
-               cancelled: Callable[[], bool] | None = None) -> list[RowResult]:
+               cancelled: Callable[[], bool] | None = None, script: str | None = None) -> list[RowResult]:
     expressions, compilation_errors = compile_mappings(mappings, frame.columns)
+    program = None
+    if script is not None:
+        expressions, compilation_errors = {}, {}
+        try:
+            program = MappingProgram(script)
+        except Exception as exc:
+            compilation_errors["script"] = f"{type(exc).__name__}: {exc}"
     results = []
     for position in range(len(frame)):
         result = RowResult(position)
@@ -284,7 +437,8 @@ def stage_rows(frame: pd.DataFrame, mappings: dict[str, str], status_mapping=Sta
             result.error = "Run cancelled before this row was staged"
         else:
             try:
-                patient, errors = patient_from_row(frame.iloc[position], expressions, status_mapping)
+                patient, errors = (program.patient(frame.iloc[position], status_mapping) if program
+                                   else patient_from_row(frame.iloc[position], expressions, status_mapping))
                 result.patient = patient
                 errors = [f"{name}: {error}" for name, error in compilation_errors.items()] + errors
                 if errors:
@@ -314,7 +468,7 @@ def stage_rows(frame: pd.DataFrame, mappings: dict[str, str], status_mapping=Sta
     return results
 
 
-def export_frame(results: list[RowResult], detailed=False) -> pd.DataFrame:
+def export_records(results: list[RowResult], detailed=False) -> list[dict]:
     """Preserve source order and every source row, including failures/skips."""
     records = []
     for result in results:
@@ -326,12 +480,20 @@ def export_frame(results: list[RowResult], detailed=False) -> pd.DataFrame:
             record.update(source_row=result.position + 1, outcome=result.outcome, error=result.error)
             record.update({name: getattr(result.patient, name)() if result.patient else None
                            for name in PATIENT_FIELDS})
-            record.update({f"n{i}": int(result.nodes[i - 1]) if result.nodes else None
+            record.update({f"n{i}": int(result.nodes[i - 1]) if result.nodes and result.nodes[i - 1] is not None else None
                            for i in range(1, 15)})
             record["visited_nodes"] = ",".join(f"n{i}" for i in result.visited)
         records.append(record)
+    return records
+
+
+def export_columns(detailed=False):
     columns = ["stage_type", "stage_number"]
     if detailed:
         columns += ["source_row", "outcome", "error", *PATIENT_FIELDS,
                     *(f"n{i}" for i in range(1, 15)), "visited_nodes"]
-    return pd.DataFrame.from_records(records, columns=columns)
+    return columns
+
+
+def export_frame(results: list[RowResult], detailed=False) -> pd.DataFrame:
+    return pd.DataFrame.from_records(export_records(results, detailed), columns=export_columns(detailed))

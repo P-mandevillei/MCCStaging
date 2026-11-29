@@ -262,6 +262,106 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(editor.text(), 'col["tumor\'s size"]')
         self.assertTrue(event.isAccepted())
 
+    def test_profiles_before_source_csv_and_advanced_script_round_trip(self):
+        from mcc_ui.fileio import read_datatypes, read_rules
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            types = root / "types.json"
+            types.write_text('{"size": "Number", "missing column": "Text"}', encoding="utf-8")
+            self.assertTrue(self.window.load_datatypes(types))
+            self.assertEqual(self.window.pending_types["size"], "Number")
+            self.assertTrue(self.window.save_datatypes(root / "saved.json"))
+            self.assertEqual(read_datatypes(root / "saved.json"), self.window.pending_types)
+            source = "import math\ndef primary_size(row):\n    return math.sqrt(float(row['size']))\n"
+            script = root / "rules.py"
+            script.write_text(source, encoding="utf-8")
+            self.assertTrue(self.window.load_rules(script))
+            self.assertEqual(self.window.script_source, source)
+            self.assertTrue(self.window.script_button.isVisible())
+            self.assertTrue(self.window.editors["primary_size"].isReadOnly())
+            exported = root / "saved.py"
+            self.assertTrue(self.window.save_rules(exported))
+            self.assertIn(source.strip(), read_rules(exported).source)
+            # The operation log must be runnable Python, including multi-line rules.
+            ast.parse(self.window.last_command)
+            exec(self.window.last_command, {})
+            self.window.clear_mappings()
+            self.assertIsNone(self.window.script_source)
+            self.assertIsNone(self.window.pending_rules)
+            self.assertFalse(self.window.editors["primary_size"].isReadOnly())
+
+    def test_results_import_without_source_partial_diagnostics_and_reexport(self):
+        from mcc_ui.fileio import read_results
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "saved.csv"
+            path.write_text("source_row,stage_type,stage_number,n1\n7,Clinical,IV,1\n12,Pathological,I,0\n", encoding="utf-8")
+            self.assertTrue(self.window.load_results(path))
+            self.assertFalse(self.window.results_attached)
+            self.assertEqual(self.window.result_table.rowCount(), 2)
+            self.window.result_selected(1, 0)
+            self.assertIn("Source row 12", self.window.selection_title.text())
+            self.assertIn("Pathological Stage I", self.window.selection_title.text())
+            self.assertEqual(self.window.detail_stack.currentIndex(), 1)
+            self.assertIn("UNKNOWN", self.window.details.toPlainText())
+            self.assertTrue(self.window.export_button.isEnabled())
+            exported = root / "copy.csv"
+            self.assertTrue(self.window.save_export(exported, True))
+            self.assertEqual([r.position for r in read_results(exported).results], [6, 11])
+            before = exported.read_bytes()
+            exec(self.window.last_command, {})
+            self.assertEqual(exported.read_bytes(), before)
+            bad = root / "bad.csv"
+            bad.write_text("unrelated\nvalue\n", encoding="utf-8")
+            old = self.window.results
+            self.assertFalse(self.window.load_results(bad))
+            self.assertIs(self.window.results, old)
+
+    def test_profile_import_applies_matching_columns_and_defaults_missing_rules(self):
+        self.load_sample()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "types.json"
+            path.write_text('{"primary_size": "Number", "absent": "Integer"}', encoding="utf-8")
+            self.assertTrue(self.window.load_datatypes(path))
+            self.assertEqual(self.window.types["primary_size"], "Number")
+            self.assertEqual(self.window.types["has_known_primary"], "Auto")
+            rules = root / "rules.py"
+            rules.write_text('MAPPINGS = {"primary_size": "absent", "has_known_primary": "True"}', encoding="utf-8")
+            self.assertTrue(self.window.load_rules(rules))
+            self.assertEqual(self.window.editors["primary_size"].text(), "status.UNKNOWN")
+            self.assertIn("absent", self.window.log.toPlainText())
+            self.window.preview()
+            self.assertEqual(self.window.previews["primary_size"].text(), "UNKNOWN")
+
+    def test_imported_sparse_results_match_source_row_not_table_index(self):
+        self.load_sample()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sparse.csv"
+            path.write_text("source_row,stage_type,stage_number\n4,Clinical,I\n2,Pathological,IV\n", encoding="utf-8")
+            self.assertTrue(self.window.load_results(path))
+            self.assertTrue(self.window.results_attached)
+            self.window.result_selected(0, 0)
+            self.assertEqual(self.window.current_position, 3)
+            self.assertIn("Clinical Stage I", self.window.selection_title.text())
+            self.window.result_selected(1, 0)
+            self.assertEqual(self.window.current_position, 1)
+            self.assertIn("Pathological Stage IV", self.window.selection_title.text())
+
+    def test_advanced_script_preview_worker_and_logged_replay(self):
+        self.load_sample()
+        script = Path(__file__).resolve().parents[1] / "examples" / "mapping_rules.py"
+        self.assertTrue(self.window.load_rules(script))
+        self.window.preview()
+        self.assertEqual(self.window.previews["primary_size"].text(), "Number(1.5)")
+        self.window.start_staging()
+        self.wait_for_worker()
+        self.assertEqual([r.stage_number for r in self.window.results], ["I", "IIA", "IV", "", "IIIA"])
+        replay = {}
+        exec(self.window.run_command, replay)
+        self.assertEqual([r.outcome for r in replay["results"]], [r.outcome for r in self.window.results])
+        self.assertEqual(replay["script_source"], script.read_text(encoding="utf-8"))
+
     def test_empty_cell_logic_previews_unknown(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "empty-values.csv"
