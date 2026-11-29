@@ -24,18 +24,29 @@ glibc 2.31. Windows and macOS retain the full PySide6 6.x version range. See the
 
 ## Workflow
 
-1. **Import CSV.** The upper left shows the data and a draggable list of columns.
-   Choose Auto, Text, Number, Integer or Boolean for each column. Auto infers
+The workspace has three panes: CSV data, Patient mappings, and Output and errors.
+Drag the borders to resize them, or drag a pane title to move or float it.
+Close a pane with its × button and restore it from **Panes** on the toolbar.
+**Panes → Reset layout** restores all three to their original positions.
+
+1. **Import CSV.** Each source column has a datatype dropdown directly below
+   its name in the table header. Choose Auto, Text, Number, Integer or Boolean
+   while viewing the data. The selectors follow column resizing and scrolling.
+   Click a column name to sort, or drag it onto a Patient field. Auto infers
    numeric columns and true/false columns; otherwise it keeps text. Invalid
    conversions are marked in the table and reported for affected mappings.
+   Press **Ctrl+F** in the CSV pane (or click **Find**) to search column names.
+   Matching ignores case and accepts part of a name; the table scrolls to and
+   highlights the current match. Use **Enter / Shift+Enter** or the arrow buttons
+   to cycle through matches, and **Esc** to close search.
 2. **Map Patient fields on the right.** Drag a column name (or a table cell) onto
    a field. A drop inserts an expression such as `col['primary_size']`. Edit that
    expression to add conditions or combine columns. The value beside each field
-   previews the selected row. “Match identical column names” is useful for the
-   supplied sample CSV. Clearing a field leaves its Patient default, UNSET.
-3. **Hide irrelevant rows.** Select one or several rows and click “Hide selected
-   rows.” “Show all rows” restores them. Hidden rows are excluded when “Skip
-   hidden rows when staging” is checked. Uncheck it to stage the entire CSV.
+   previews the selected row. “Match columns” is useful for the
+   supplied sample CSV. Clearing a field defaults it to `status.UNKNOWN`.
+3. **Hide irrelevant rows.** Select rows in the table and click “Hide rows.”
+   “Show all” restores them. Hidden rows are excluded when “Skip hidden” is
+   checked. Uncheck it to stage the entire CSV.
    Sorting and hiding preserve source row identities.
 4. **Auto-stage.** Staging runs in a background thread. Mapping, validation and
    staging exceptions are kept per row; other rows continue. Cancel marks
@@ -50,6 +61,17 @@ glibc 2.31. Windows and macOS retain the full PySide6 6.x version range. See the
 The bottom panel also has a Run output log and an All results table. Selecting
 an All results entry opens that row's diagnostics, including hidden/skipped rows.
 Row numbers refer to the CSV's data rows, starting at 1 (excluding the header).
+
+**Run output** also records complete Python snippets for importing, changing
+datatypes or mappings, excluding rows, staging, and exporting. Each snippet
+includes the absolute input path and current settings. **Copy command** copies
+the latest snippet; select an earlier snippet in the log to copy an older
+operation. Paste into a Python session or script with the project dependencies
+installed. Staging snippets assign `results`; inspect them with
+`export_frame(results, detailed=True)`. Export snippets recreate the run and
+write the requested CSV. Cancelled runs include the interruption boundary for
+replay. Source cell values are not embedded in commands; replay reads the source
+file again, so keep the input file unchanged to reproduce the same results.
 
 ## Expressions and status values
 
@@ -81,8 +103,14 @@ not remapped:
 
 Supported syntax includes arithmetic, comparisons, `and/or/not`, membership and
 Python conditional expressions. Helpers: `is_missing`, `int`, `float`, `str`,
-`bool`, `abs`, `min`, `max`, `round`. Guard nullable conditions with
-`is_missing(column)`; a Python boolean condition cannot interpret `pd.NA`.
+`bool`, `abs`, `min`, `max`, `round`. Empty cells (including whitespace) and
+operations requiring their values, such as `int(size)` or a condition on `size`,
+use the missing-value mapping, which defaults to `status.UNKNOWN`. Unmapped
+Patient fields also default to UNKNOWN. Use `is_missing(column)` to explicitly
+choose another result, such as `status.NA if is_missing(size) else float(size)`.
+Short-circuit branches that do not use the empty cell keep their own result.
+Invalid expressions, nonempty invalid values and unrelated calculation errors
+are still reported. Patient consistency validation still applies.
 Text codes such as “positive” require an explicit expression or Boolean datatype.
 Imports, statements, comprehensions, arbitrary function calls and object
 attributes other than the listed status constants are rejected. This expression

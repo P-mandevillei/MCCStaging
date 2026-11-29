@@ -39,7 +39,30 @@ NODE_LABELS = (
 )
 
 
+class _MissingCellError(Exception):
+    """An operation needed a value that is absent from this source row."""
+
+
+class _MissingCell:
+    """Distinguish errors caused by empty cells from unrelated expression bugs."""
+
+    def _undefined(self, *args):
+        raise _MissingCellError
+
+    __bool__ = __int__ = __float__ = __index__ = __str__ = _undefined
+    __iter__ = __abs__ = __round__ = __neg__ = __pos__ = _undefined
+    __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = _undefined
+    __add__ = __radd__ = __sub__ = __rsub__ = _undefined
+    __mul__ = __rmul__ = __truediv__ = __rtruediv__ = _undefined
+    __floordiv__ = __rfloordiv__ = __mod__ = __rmod__ = _undefined
+
+
+_MISSING_CELL = _MissingCell()
+
+
 def is_missing(value) -> bool:
+    if isinstance(value, _MissingCell):
+        return True
     if isinstance(value, str):
         return not value.strip()
     return bool(pd.isna(value)) if pd.api.types.is_scalar(value) else False
@@ -171,10 +194,17 @@ class Expression:
         for column in self.dependencies:
             if isinstance(row[column], InvalidValue):
                 raise ValueError(row[column].message)
-        environment = {c: row[c] for c in self.dependencies if c.isidentifier() and c not in RESERVED}
-        environment.update(HELPERS, col=row, status=PatientStatus)
-        with np.errstate(divide="raise", invalid="raise", over="raise"):
-            return eval(self.code, {"__builtins__": {}}, environment)
+        # Missing values propagate only when actually used. Explicit is_missing
+        # guards and short-circuit branches still get to supply their own result.
+        columns = {c: _MISSING_CELL if is_missing(row[c]) else row[c] for c in self.dependencies}
+        environment = {c: value for c, value in columns.items() if c.isidentifier() and c not in RESERVED}
+        environment.update(HELPERS, col=columns, status=PatientStatus)
+        try:
+            with np.errstate(divide="raise", invalid="raise", over="raise"):
+                value = eval(self.code, {"__builtins__": {}}, environment)
+            return pd.NA if isinstance(value, _MissingCell) else value
+        except _MissingCellError:
+            return pd.NA
 
 
 def column_expression(column: str) -> str:
@@ -195,8 +225,9 @@ def compile_mappings(mappings: dict[str, str], columns) -> tuple[dict[str, Expre
 
 def patient_from_row(row: pd.Series, expressions: dict[str, Expression],
                      mapping: StatusMapping) -> tuple[Patient, list[str]]:
-    # Fresh defaults avoid the mutable default objects in Patient.__init__.
-    values = {name: PatientStatus() for name in PATIENT_FIELDS}
+    # Workbench fields without a mapping represent unknown data. Keep these
+    # independent of each other and the original Patient API's mutable defaults.
+    values = {name: PatientStatus(PatientStatus.UNKNOWN) for name in PATIENT_FIELDS}
     errors = []
     for name, expression in expressions.items():
         try:

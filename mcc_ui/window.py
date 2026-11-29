@@ -4,19 +4,21 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from pprint import pformat
 
 import pandas as pd
 from PySide6.QtCore import (
-    QAbstractTableModel, QMimeData, QModelIndex, QSortFilterProxyModel,
+    QAbstractTableModel, QMimeData, QModelIndex, QSignalBlocker, QSortFilterProxyModel,
     Qt, QThread, QTimer, Signal,
 )
-from PySide6.QtGui import QColor, QDrag, QFont
+from PySide6.QtGui import QColor, QDrag, QFont, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QFileDialog,
-    QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
+    QApplication, QAbstractButton, QAbstractItemView, QCheckBox, QComboBox, QDockWidget, QFileDialog,
+    QFormLayout, QHeaderView, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
     QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSplitter,
-    QStackedWidget, QTabWidget, QTableView, QTableWidget, QTableWidgetItem,
-    QTextBrowser, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QSizePolicy, QToolBar,
+    QStackedWidget, QTabBar, QTabWidget, QTableView, QTableWidget, QTableWidgetItem,
+    QTextBrowser, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .chart import ChartView
@@ -30,6 +32,13 @@ from .engine import (
 COLUMN_MIME = "application/x-mcc-csv-column"
 
 
+class FileLabel(QLabel):
+    def minimumSizeHint(self):
+        size = super().minimumSizeHint()
+        size.setWidth(0)
+        return size
+
+
 def column_mime(name):
     mime = QMimeData()
     mime.setData(COLUMN_MIME, json.dumps(name).encode())
@@ -37,20 +46,223 @@ def column_mime(name):
     return mime
 
 
-class ColumnList(QTreeWidget):
-    def startDrag(self, actions):
-        item = self.currentItem()
-        if item:
+class DatatypeHeader(QHeaderView):
+    """Keep column names sortable/draggable above inline datatype selectors."""
+
+    datatype_changed = Signal(str, str)
+
+    def __init__(self, parent=None):
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self.selectors = {}
+        self._drag_start = None
+        self._drag_column = None
+        self.search_section = -1
+        self.setMinimumSectionSize(95)
+        self.setSectionsClickable(True)
+        self.sectionResized.connect(self.position_selectors)
+        self.sectionMoved.connect(self.position_selectors)
+        self.geometriesChanged.connect(self.position_selectors)
+
+    def selector_height(self):
+        return max(22, self.fontMetrics().height() + 8)
+
+    def sizeHint(self):
+        size = super().sizeHint()
+        size.setHeight(size.height() + self.selector_height() + 4)
+        return size
+
+    def paintSection(self, painter, rect, logical_index):
+        super().paintSection(painter, rect.adjusted(0, 0, 0, -self.selector_height() - 4),
+                             logical_index)
+        if logical_index == self.search_section:
+            painter.save()
+            painter.fillRect(rect, QColor(15, 118, 110, 25))
+            painter.setPen(QColor("#0f766e"))
+            painter.drawRect(rect.adjusted(0, 0, -1, -1))
+            painter.restore()
+
+    def highlight_search(self, section):
+        self.search_section = section
+        self.viewport().update()
+
+    def set_columns(self, datatypes):
+        for name in self.selectors.keys() - datatypes.keys():
+            combo = self.selectors.pop(name)
+            combo.hide()
+            combo.deleteLater()
+        for name, datatype in datatypes.items():
+            if name not in self.selectors:
+                combo = QComboBox(self.viewport())
+                combo.setCursor(Qt.CursorShape.PointingHandCursor)
+                combo.addItems(DATATYPES)
+                combo.setToolTip(f"Datatype for {name}. Drag the column name to a Patient field.")
+                combo.setAccessibleName(f"Datatype for {name}")
+                combo.currentTextChanged.connect(
+                    lambda kind, column=name: self.datatype_changed.emit(column, kind))
+                self.selectors[name] = combo
+            combo = self.selectors[name]
+            # Rebuilding a frame must preserve the active editor and avoid
+            # triggering another conversion while syncing its selected type.
+            with QSignalBlocker(combo):
+                combo.setCurrentText(datatype)
+        self._columns = tuple(datatypes)
+        self.position_selectors()
+        self.updateGeometry()
+
+    def position_selectors(self, *_):
+        height = self.selector_height()
+        for section, name in enumerate(getattr(self, "_columns", ()), 1):
+            combo = self.selectors[name]
+            x = self.sectionViewportPosition(section)
+            width = self.sectionSize(section)
+            # Let the viewport clip offscreen editors. Hiding a focused combo
+            # while scrolling would move focus and scroll the table back to it.
+            visible = section < self.count() and not self.isSectionHidden(section)
+            combo.setVisible(visible)
+            if visible:
+                combo.setGeometry(x + 4, self.height() - height - 3, max(0, width - 8), height)
+
+    def paintEvent(self, event):
+        # Also covers offsets changed by table scrolling or model resets.
+        self.position_selectors()
+        super().paintEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.position_selectors()
+
+    def mousePressEvent(self, event):
+        self._drag_start = None
+        self._drag_column = None
+        section = self.logicalIndexAt(event.position().toPoint())
+        if event.button() == Qt.MouseButton.LeftButton and section > 0:
+            x = event.position().x() - self.sectionViewportPosition(section)
+            # Leave the resize handles and dropdowns to their normal controls.
+            if 4 < x < self.sectionSize(section) - 4:
+                self._drag_start = event.position().toPoint()
+                self._drag_column = self.model().headerData(section, Qt.Orientation.Horizontal)
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if (self._drag_start is not None and event.buttons() & Qt.MouseButton.LeftButton
+                and (event.position().toPoint() - self._drag_start).manhattanLength()
+                >= QApplication.startDragDistance()):
+            name = self._drag_column
+            self._drag_start = None
             drag = QDrag(self)
-            drag.setMimeData(column_mime(item.text(0)))
+            drag.setMimeData(column_mime(name))
             drag.exec(Qt.DropAction.CopyAction)
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_start = None
+        super().mouseReleaseEvent(event)
+
+
+class ColumnSearch(QWidget):
+    """Find source headers without changing the selected rows or table data."""
+
+    def __init__(self, table, parent):
+        super().__init__(parent)
+        self.table = table
+        self.matches = []
+        self.match_index = -1
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        self.query = QLineEdit()
+        self.query.setPlaceholderText("Find column…")
+        self.query.setAccessibleName("Find column by name")
+        self.query.setClearButtonEnabled(True)
+        self.query.textChanged.connect(self.refresh)
+        self.query.returnPressed.connect(lambda: self.move_match(1))
+        layout.addWidget(self.query, 1)
+        self.count = QLabel()
+        layout.addWidget(self.count)
+        self.previous = QPushButton("↑")
+        self.next = QPushButton("↓")
+        self.dismiss = QPushButton("×")
+        for button, tooltip, callback in (
+            (self.previous, "Previous matching column (Shift+Enter)", lambda: self.move_match(-1)),
+            (self.next, "Next matching column (Enter)", lambda: self.move_match(1)),
+            (self.dismiss, "Close search (Esc)", self.close_search),
+        ):
+            button.setToolTip(tooltip)
+            button.setAccessibleName(tooltip)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(callback)
+            layout.addWidget(button)
+        self.find_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Find), parent)
+        self.find_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.find_shortcut.activated.connect(self.open_search)
+        self.escape_shortcut = QShortcut(QKeySequence("Esc"), self)
+        self.escape_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.escape_shortcut.activated.connect(self.close_search)
+        self.previous_shortcut = QShortcut(QKeySequence("Shift+Return"), self)
+        self.previous_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.previous_shortcut.activated.connect(lambda: self.move_match(-1))
+        table.model().modelReset.connect(self.refresh)
+        table.model().columnsInserted.connect(self.refresh)
+        table.model().columnsRemoved.connect(self.refresh)
+        table.model().headerDataChanged.connect(self.refresh)
+        table.horizontalHeader().sectionMoved.connect(self.refresh)
+        self.hide()
+        self.refresh()
+
+    def open_search(self):
+        self.show()
+        self.refresh()
+        self.query.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.query.selectAll()
+
+    def close_search(self):
+        self.hide()
+        self.table.horizontalHeader().highlight_search(-1)
+        self.table.setFocus(Qt.FocusReason.ShortcutFocusReason)
+
+    def refresh(self, *_):
+        query = self.query.text().strip().casefold()
+        model = self.table.model()
+        header = self.table.horizontalHeader()
+        self.matches = sorted(
+            (section for section in range(1, model.columnCount())
+             if query and query in str(model.headerData(section, Qt.Orientation.Horizontal)).casefold()),
+            key=header.visualIndex,
+        )
+        self.match_index = -1
+        self.previous.setEnabled(bool(self.matches))
+        self.next.setEnabled(bool(self.matches))
+        self.count.setToolTip("")
+        header.highlight_search(-1)
+        if self.matches and not self.isHidden():
+            self.move_match(1)
+        else:
+            self.count.setText("No matches" if query else "")
+
+    def move_match(self, direction):
+        if not self.matches:
+            return
+        self.match_index = (self.match_index + direction) % len(self.matches)
+        section = self.matches[self.match_index]
+        header = self.table.horizontalHeader()
+        bar = self.table.horizontalScrollBar()
+        if self.table.horizontalScrollMode() == QAbstractItemView.ScrollMode.ScrollPerPixel:
+            bar.setValue(header.sectionPosition(section)
+                         - max(0, (self.table.viewport().width() - header.sectionSize(section)) // 2))
+        else:
+            bar.setValue(sum(not header.isSectionHidden(header.logicalIndex(i))
+                             for i in range(header.visualIndex(section))))
+        header.highlight_search(section)
+        self.count.setText(f"{self.match_index + 1}/{len(self.matches)}")
+        self.count.setToolTip(str(self.table.model().headerData(section, Qt.Orientation.Horizontal)))
 
 
 class MappingEdit(QLineEdit):
     def __init__(self):
         super().__init__()
         self.setAcceptDrops(True)
-        self.setPlaceholderText("Default UNSET · drop a column or enter Python")
+        self.setPlaceholderText("Default UNKNOWN · drop a column or enter Python")
         self.setClearButtonEnabled(True)
         self.setToolTip('Drop a column here, or enter an expression such as status.YES if size > 2 else status.NO')
 
@@ -203,6 +415,9 @@ class MainWindow(QMainWindow):
         self.results: list[RowResult] = []
         self.current_position = None
         self.worker = None
+        self.source_path = None
+        self.run_command = ""
+        self.last_command = ""
         self.close_pending = False
         self.editors = {}
         self.previews = {}
@@ -213,22 +428,20 @@ class MainWindow(QMainWindow):
         self._build()
 
     def _build(self):
+        # A hidden central widget lets the three docks use the whole workspace.
         central = QWidget()
         self.setCentralWidget(central)
-        layout = QVBoxLayout(central)
-        layout.setContentsMargins(18, 14, 18, 14)
-        title = QLabel("MCC Staging Workbench")
-        title.setObjectName("title")
-        subtitle = QLabel("Import a CSV, map Patient fields, then inspect each staging decision.")
-        subtitle.setObjectName("muted")
-        layout.addWidget(title)
-        layout.addWidget(subtitle)
-
-        actions = QHBoxLayout()
+        central.hide()
+        self.setDockNestingEnabled(True)
+        actions = QToolBar("Actions", self)
+        actions.setMovable(False)
+        actions.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
+        self.addToolBar(actions)
         self.import_button = QPushButton("Import CSV…")
         self.import_button.clicked.connect(self.choose_csv)
-        self.file_label = QLabel("No CSV loaded")
+        self.file_label = FileLabel("No CSV loaded")
         self.file_label.setObjectName("muted")
+        self.file_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.stage_button = QPushButton("Auto-stage")
         self.stage_button.setObjectName("primary")
         self.stage_button.setEnabled(False)
@@ -237,71 +450,127 @@ class MainWindow(QMainWindow):
         self.cancel_button.setEnabled(False)
         self.cancel_button.clicked.connect(self.cancel_staging)
         self.progress_bar = QProgressBar()
-        self.progress_bar.setFixedWidth(170)
+        self.progress_bar.setFixedWidth(110)
         self.progress_bar.setValue(0)
         for widget in (self.import_button, self.file_label):
             actions.addWidget(widget)
-        actions.addStretch()
         for widget in (self.progress_bar, self.cancel_button, self.stage_button):
             actions.addWidget(widget)
-        layout.addLayout(actions)
-
-        vertical = QSplitter(Qt.Orientation.Vertical)
-        top = QSplitter(Qt.Orientation.Horizontal)
         self.left = self._data_panel()
         self.right = self._mapping_panel()
-        top.addWidget(self.left)
-        top.addWidget(self.right)
-        top.setSizes([800, 650])
-        vertical.addWidget(top)
-        vertical.addWidget(self._output_panel())
-        vertical.setSizes([550, 380])
-        vertical.setChildrenCollapsible(False)
-        layout.addWidget(vertical)
+        self.output = self._output_panel()
+        self.panes = []
+        panes_menu = QMenu(self)
+        for title, name, panel, area in (
+            ("1 · CSV data", "data", self.left, Qt.DockWidgetArea.TopDockWidgetArea),
+            ("2 · Patient mappings", "mapping", self.right, Qt.DockWidgetArea.TopDockWidgetArea),
+            ("3 · Output and errors", "output", self.output, Qt.DockWidgetArea.BottomDockWidgetArea),
+        ):
+            dock = QDockWidget(title, self)
+            dock.setObjectName(name + "_pane")
+            dock.setWidget(panel)
+            self.addDockWidget(area, dock)
+            self.panes.append(dock)
+            panes_menu.addAction(dock.toggleViewAction())
+        self.splitDockWidget(self.panes[0], self.panes[1], Qt.Orientation.Horizontal)
+        self.resizeDocks(self.panes[:2], [800, 650], Qt.Orientation.Horizontal)
+        self.resizeDocks([self.panes[0], self.panes[2]], [550, 380], Qt.Orientation.Vertical)
+        self.default_layout = self.saveState()
+        panes_menu.addSeparator()
+        panes_menu.addAction("Reset layout", self.reset_layout)
+        panes_button = QToolButton()
+        panes_button.setText("Panes")
+        panes_button.setToolTip("Show or hide panes; drag pane borders to resize, or titles to rearrange")
+        panes_button.setMenu(panes_menu)
+        panes_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        actions.addWidget(panes_button)
         self.statusBar().showMessage("Ready · no data leaves this application")
 
+        # Define all palette roles as well as widget backgrounds. Otherwise a
+        # system dark palette can leak black into tabs, viewports and scroll areas.
+        palette = QPalette()
+        for role, color in (
+            (QPalette.ColorRole.Window, "#eef3f7"),
+            (QPalette.ColorRole.WindowText, "#182838"),
+            (QPalette.ColorRole.Base, "#ffffff"),
+            (QPalette.ColorRole.AlternateBase, "#f1f5f9"),
+            (QPalette.ColorRole.Text, "#182838"),
+            (QPalette.ColorRole.Button, "#e8eef4"),
+            (QPalette.ColorRole.ButtonText, "#182838"),
+            (QPalette.ColorRole.Highlight, "#0f766e"),
+            (QPalette.ColorRole.HighlightedText, "#ffffff"),
+            (QPalette.ColorRole.ToolTipBase, "#ffffff"),
+            (QPalette.ColorRole.ToolTipText, "#182838"),
+            (QPalette.ColorRole.PlaceholderText, "#526579"),
+        ):
+            palette.setColor(role, QColor(color))
+        self.setPalette(palette)
         self.setStyleSheet("""
             QMainWindow { background: #f4f7fa; }
-            QWidget { color: #182838; font-size: 12px; }
-            QLabel#title { font-size: 24px; font-weight: 700; }
-            QLabel#muted { color: #64748b; }
-            QGroupBox { font-weight: 600; border: 1px solid #d4dee8;
-                        border-radius: 6px; margin-top: 14px; padding-top: 14px; }
-            QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 5px; }
-            QLineEdit, QComboBox, QPlainTextEdit, QTextBrowser, QTreeWidget,
-            QTableView { background: white; border: 1px solid #d4dee8;
-                         border-radius: 3px; padding: 3px; }
+            QWidget { background: #eef3f7; color: #182838; font-size: 12px; }
+            QLabel#muted { color: #526579; }
+            QDockWidget::title { background: #dfe8f0; padding: 4px 6px; font-weight: 600; }
+            QToolBar { spacing: 6px; padding: 4px; border: 0; }
+            QTabWidget::pane { background: white; border: 1px solid #c4d1dd; }
+            QTabBar::tab { background: #dfe8f0; padding: 5px 10px; }
+            QTabBar::tab:selected { background: white; color: #115e59; }
+            QLineEdit, QComboBox, QPlainTextEdit, QTextBrowser,
+            QTableView { background: white; alternate-background-color: #f1f5f9;
+                         selection-background-color: #0f766e; selection-color: white;
+                         border: 1px solid #d4dee8; border-radius: 2px; padding: 2px; }
+            QAbstractScrollArea > QWidget { background: white; }
+            QComboBox QAbstractItemView { background: white; color: #182838;
+                                       selection-background-color: #0f766e; selection-color: white; }
             QLineEdit[invalid="true"] { border: 1px solid #e11d48; background: #fff1f2; }
-            QPushButton, QToolButton { padding: 6px 11px; border: 1px solid #b9c8d6;
-                                      border-radius: 4px; background: #fff; }
+            QPushButton, QToolButton { padding: 3px 7px; border: 1px solid #b9c8d6;
+                                      border-radius: 3px; background: #fff; }
+            QPushButton:hover, QToolButton:hover { background: #dceeea; }
             QPushButton#primary { background: #0f766e; color: white; font-weight: 700; }
-            QPushButton:disabled { color: #94a3b8; background: #edf2f7; }
-            QHeaderView::section { background: #eaf0f5; padding: 6px; border: 0; }
+            QPushButton:disabled { color: #64748b; background: #e8eef4; }
+            QHeaderView::section { background: #eaf0f5; padding: 4px; border: 0; }
+            QMenu { background: white; color: #182838; }
+            QMenu::item:selected { background: #dceeea; }
+            QMainWindow::separator { background: #c4d1dd; width: 6px; height: 6px; }
+            QMainWindow::separator:hover { background: #0f766e; }
             QSplitter::handle { background: #dbe4ec; }
         """)
+        for control in self.findChildren(QWidget):
+            if isinstance(control, (QAbstractButton, QComboBox, QTabBar)):
+                control.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def reset_layout(self):
+        self.restoreState(self.default_layout)
+        for pane in self.panes:
+            pane.show()
+
+    @staticmethod
+    def _panel():
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(4)
+        return panel, layout
 
     def _data_panel(self):
-        panel = QGroupBox("1 · CSV data")
-        layout = QVBoxLayout(panel)
-        self.columns = ColumnList()
-        self.columns.setHeaderLabels(["Column · drag to a Patient field →", "Datatype"])
-        self.columns.setRootIsDecorated(False)
-        self.columns.setDragEnabled(True)
-        self.columns.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
-        self.columns.setMaximumHeight(175)
-        self.columns.setMinimumHeight(90)
-        self.columns.setColumnWidth(0, 370)
-        layout.addWidget(self.columns)
+        panel, layout = self._panel()
         row_actions = QHBoxLayout()
-        self.hide_button = QPushButton("Hide selected rows")
+        self.hide_button = QPushButton("Hide rows")
+        self.hide_button.setToolTip("Hide selected rows")
         self.hide_button.clicked.connect(self.hide_selected)
-        self.show_button = QPushButton("Show all rows")
+        self.show_button = QPushButton("Show all")
         self.show_button.clicked.connect(lambda: self.set_hidden(set()))
-        self.skip_hidden = QCheckBox("Skip hidden rows when staging")
+        self.skip_hidden = QCheckBox("Skip hidden")
+        self.skip_hidden.setToolTip("Exclude hidden rows when staging")
         self.skip_hidden.setChecked(True)
         self.skip_hidden.toggled.connect(self.invalidate_results)
+        self.skip_hidden.toggled.connect(self.log_row_filter)
         for widget in (self.hide_button, self.show_button, self.skip_hidden):
             row_actions.addWidget(widget)
+        row_actions.addStretch()
+        find_button = QPushButton("Find")
+        find_button.setToolTip("Find a column by name (Ctrl+F)")
+        find_button.clicked.connect(lambda: self.column_search.open_search())
+        row_actions.addWidget(find_button)
         layout.addLayout(row_actions)
         self.row_count = QLabel("0 rows")
         self.row_count.setObjectName("muted")
@@ -310,7 +579,11 @@ class MainWindow(QMainWindow):
         self.proxy = RowFilter(self)
         self.proxy.setSourceModel(self.model)
         self.table = QTableView()
+        self.datatype_header = DatatypeHeader(self.table)
+        self.table.setHorizontalHeader(self.datatype_header)
         self.table.setModel(self.proxy)
+        self.datatype_header.datatype_changed.connect(self.change_type)
+        self.table.horizontalScrollBar().valueChanged.connect(self.datatype_header.position_selectors)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setDragEnabled(True)
@@ -322,22 +595,26 @@ class MainWindow(QMainWindow):
         self.table.setWordWrap(False)
         self.table.setAlternatingRowColors(True)
         self.table.selectionModel().currentRowChanged.connect(self.row_selected)
-        layout.addWidget(self.table)
+        self.table.verticalHeader().setDefaultSectionSize(24)
+        layout.addWidget(self.table, 1)
+        self.column_search = ColumnSearch(self.table, panel)
+        layout.insertWidget(1, self.column_search)
         return panel
 
     def _mapping_panel(self):
-        panel = QGroupBox("2 · Patient instance variables")
-        layout = QVBoxLayout(panel)
+        panel, layout = self._panel()
         hint = QLabel("Drop a column onto a field. Edit the same expression for advanced rules.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         shortcuts = QHBoxLayout()
-        match_button = QPushButton("Match identical column names")
+        match_button = QPushButton("Match columns")
+        match_button.setToolTip("Match Patient fields to identical column names")
         match_button.clicked.connect(self.match_names)
         clear_button = QPushButton("Clear mappings")
-        clear_button.clicked.connect(lambda: [edit.clear() for edit in self.editors.values()])
+        clear_button.clicked.connect(self.clear_mappings)
         shortcuts.addWidget(match_button)
         shortcuts.addWidget(clear_button)
+        shortcuts.addStretch()
         layout.addLayout(shortcuts)
 
         mapping_toggle = QToolButton()
@@ -355,6 +632,7 @@ class MainWindow(QMainWindow):
                 combo.addItem(f"{name} ({code})", code)
             combo.setCurrentIndex(list(STATUS_CODES).index(default))
             combo.currentIndexChanged.connect(self.mapping_changed)
+            combo.currentIndexChanged.connect(self.log_mappings)
             self.status_combos[kind] = combo
             option_layout.addRow(kind.capitalize(), combo)
         self.status_options.hide()
@@ -367,12 +645,17 @@ class MainWindow(QMainWindow):
         scroll.setWidgetResizable(True)
         fields = QWidget()
         form = QFormLayout(fields)
+        form.setContentsMargins(4, 4, 4, 4)
+        form.setVerticalSpacing(4)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         for name in PATIENT_FIELDS:
             edit = MappingEdit()
             edit.setFont(QFont("Monospace", 10))
             edit.textChanged.connect(self.mapping_changed)
-            value = QLabel("UNSET")
-            value.setMinimumWidth(72)
+            edit.editingFinished.connect(self.log_mappings)
+            value = QLabel("UNKNOWN")
+            value.setMinimumWidth(52)
             value.setObjectName("muted")
             row = QHBoxLayout()
             row.addWidget(edit, 1)
@@ -402,11 +685,12 @@ class MainWindow(QMainWindow):
             <code>status.UNKNOWN if is_missing(size) else size</code><br>
             Status: YES=1, NO=0, UNKNOWN=-1, NA=-2, UNSET=-3.<br>
             Booleans and missing results use the optional mapping above. Numeric results
-            remain status codes or positive measurements/counts. Blank fields keep UNSET.<br>
+            remain status codes or positive measurements/counts. Blank mappings use UNKNOWN.<br>
+            Empty cells, including operations that need their values, use the missing-value mapping.<br>
             Helpers: <code>is_missing, int, float, str, bool, abs, min, max, round</code>.<br>
             Supports arithmetic, comparisons, <code>and/or/not</code>, membership and
-            <code>x if condition else y</code>. Guard missing conditions with
-            <code>is_missing</code>. Use <code>col['...']</code> for spaces, keywords or
+            <code>x if condition else y</code>. Use <code>is_missing</code> to explicitly
+            override missing values. Use <code>col['...']</code> for spaces, keywords or
             names reserved by helpers. Imports, arbitrary calls and statements are unavailable.
         """)
         reference.hide()
@@ -415,11 +699,9 @@ class MainWindow(QMainWindow):
         return panel
 
     def _output_panel(self):
-        panel = QGroupBox("3 · Output and errors")
-        layout = QVBoxLayout(panel)
+        panel, layout = self._panel()
         self.output_tabs = QTabWidget()
-        selected = QWidget()
-        selected_layout = QVBoxLayout(selected)
+        selected, selected_layout = self._panel()
         controls = QHBoxLayout()
         self.selection_title = QLabel("Select a row to inspect its result")
         self.selection_title.setWordWrap(True)
@@ -447,9 +729,22 @@ class MainWindow(QMainWindow):
         self.output_tabs.addTab(selected, "Selected row")
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
-        self.log.setMaximumBlockCount(20000)
+        self.log.setFont(QFont("Consolas", 10))
+        self.log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.log.setPlaceholderText("Import, mapping, validation and staging messages appear here.")
-        self.output_tabs.addTab(self.log, "Run output")
+        run_panel, run_layout = self._panel()
+        log_controls = QHBoxLayout()
+        log_hint = QLabel("Python snippets include paths and settings; paste into Python to replay.")
+        log_hint.setWordWrap(True)
+        log_controls.addWidget(log_hint, 1)
+        self.copy_command = QPushButton("Copy command")
+        self.copy_command.setEnabled(False)
+        self.copy_command.setToolTip("Copy the latest complete Python snippet")
+        self.copy_command.clicked.connect(lambda: QApplication.clipboard().setText(self.last_command))
+        log_controls.addWidget(self.copy_command)
+        run_layout.addLayout(log_controls)
+        run_layout.addWidget(self.log, 1)
+        self.output_tabs.addTab(run_panel, "Run output")
         self.result_table = QTableWidget(0, 4)
         self.result_table.setHorizontalHeaderLabels(["Source row", "Outcome", "Stage", "Error"])
         self.result_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -460,9 +755,11 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.output_tabs)
         exports = QHBoxLayout()
         self.summary = QLabel("No staging run yet")
+        self.summary.setWordWrap(True)
         exports.addWidget(self.summary, 1)
         self.export_mode = QComboBox()
-        self.export_mode.addItems(["Staging only · 2 columns", "Staging + Patient fields + node values"])
+        self.export_mode.addItems(["Staging only", "Detailed results"])
+        self.export_mode.setToolTip("Detailed results include Patient fields, node values and errors")
         exports.addWidget(self.export_mode)
         self.export_button = QPushButton("Export CSV…")
         self.export_button.setEnabled(False)
@@ -476,7 +773,46 @@ class MainWindow(QMainWindow):
         if path:
             self.load_csv(path)
 
+    @staticmethod
+    def import_command(path):
+        return (
+            "import sys\n"
+            f"sys.path.insert(0, {str(Path(__file__).resolve().parent.parent)!r})\n"
+            "import pandas as pd\n"
+            "from mcc_ui.engine import read_csv, convert_column, StatusMapping, stage_rows, export_frame\n"
+            f"raw = read_csv({str(Path(path).resolve())!r})"
+        )
+
+    def python_command(self, stage=False):
+        """Capture settings, never source cell values, in a standalone recipe."""
+        command = self.import_command(self.source_path)
+        command += (
+            f"\ntypes = {pformat(self.types, sort_dicts=False)}\n"
+            "frame = pd.DataFrame({c: convert_column(raw[c], types[c]) for c in raw.columns})\n"
+            f"mappings = {pformat(self.mappings(), sort_dicts=False)}\n"
+            f"status_mapping = {self.status_mapping()!r}\n"
+            f"hidden_rows = {repr(sorted(self.proxy.hidden))}\n"
+            f"excluded = set(hidden_rows) if {self.skip_hidden.isChecked()!r} else set()"
+        )
+        if stage:
+            command += "\nresults = stage_rows(frame, mappings, status_mapping, excluded)"
+        return command
+
+    def log_command(self, operation, command):
+        self.last_command = command
+        self.copy_command.setEnabled(True)
+        self.log.appendPlainText(f"\n# {operation} — copyable Python\n{command}\n")
+
+    def log_mappings(self, *_):
+        if self.source_path:
+            self.log_command("Update Patient mappings", self.python_command())
+
+    def log_row_filter(self, *_):
+        if self.source_path:
+            self.log_command("Update hidden rows / staging exclusions", self.python_command())
+
     def load_csv(self, path):
+        self.log_command("Import CSV", self.import_command(path))
         try:
             frame = read_csv(path)
         except Exception as exc:
@@ -484,23 +820,17 @@ class MainWindow(QMainWindow):
             self.output_tabs.setCurrentIndex(1)
             return False
         self.raw = frame
+        self.source_path = str(Path(path).resolve())
         self.types = {c: "Auto" for c in frame.columns}
         self.current_position = None
         self.proxy.set_hidden(set())
-        self.columns.clear()
-        for column in frame.columns:
-            item = QTreeWidgetItem([column, ""])
-            self.columns.addTopLevelItem(item)
-            datatype = QComboBox()
-            datatype.addItems(DATATYPES)
-            datatype.currentTextChanged.connect(lambda kind, c=column: self.change_type(c, kind))
-            self.columns.setItemWidget(item, 1, datatype)
         self.rebuild_frame()
         self.file_label.setText(Path(path).name)
         self.file_label.setToolTip(str(path))
         self.stage_button.setEnabled(len(frame) > 0)
         self.log.appendPlainText(f"Imported {Path(path).name}: {len(frame)} rows, {len(frame.columns)} columns.")
         self.log.appendPlainText("Source row numbers count data rows, starting at 1. Drag a column to map a field.")
+        self.log_command("Prepare CSV datatypes and mappings", self.python_command())
         if len(frame):
             self.table.selectRow(0)
         return True
@@ -509,6 +839,7 @@ class MainWindow(QMainWindow):
         position = self.current_position
         frame = pd.DataFrame({c: convert_column(self.raw[c], self.types[c]) for c in self.raw.columns})
         self.model.set_frame(frame)
+        self.datatype_header.set_columns(self.types)
         self.invalidate_results()
         self.update_counts()
         if position is not None:
@@ -521,6 +852,7 @@ class MainWindow(QMainWindow):
         self.types[column] = datatype
         self.rebuild_frame()
         self.log.appendPlainText(f"Datatype: {column} → {datatype}. Invalid cells are marked in the table.")
+        self.log_command("Convert column datatype", self.python_command())
 
     def mappings(self):
         return {name: edit.text() for name, edit in self.editors.items()}
@@ -529,6 +861,12 @@ class MainWindow(QMainWindow):
         for name, editor in self.editors.items():
             if name in self.raw.columns:
                 editor.setText(column_expression(name))
+        self.log_mappings()
+
+    def clear_mappings(self):
+        for editor in self.editors.values():
+            editor.clear()
+        self.log_mappings()
 
     def status_mapping(self):
         return StatusMapping(**{name: combo.currentData() for name, combo in self.status_combos.items()})
@@ -562,6 +900,7 @@ class MainWindow(QMainWindow):
             self.current_position = None
             self.details.clear()
             self.preview_timer.start()
+        self.log_row_filter()
 
     def update_counts(self):
         total = len(self.raw)
@@ -583,7 +922,7 @@ class MainWindow(QMainWindow):
             if name in errors:
                 editor.setToolTip(errors[name])
             else:
-                editor.setToolTip(editor.text() or "No mapping: Patient default UNSET")
+                editor.setToolTip(editor.text() or "No mapping: defaults to status.UNKNOWN")
         if self.current_position is None or self.current_position >= len(self.model.frame):
             for name, badge in self.previews.items():
                 badge.setText("ERROR" if name in errors else "—")
@@ -647,6 +986,8 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(0)
         excluded = set(self.proxy.hidden) if self.skip_hidden.isChecked() else set()
         self.log.appendPlainText(f"Starting Auto-stage · {len(self.raw) - len(excluded)} rows; {len(excluded)} hidden rows skipped.")
+        self.run_command = self.python_command(stage=True)
+        self.log_command("Auto-stage", self.run_command)
         self.output_tabs.setCurrentIndex(1)
         self.worker = StagingWorker(self.model.frame.copy(deep=True), self.mappings(),
                                     self.status_mapping(), excluded, self)
@@ -676,6 +1017,16 @@ class MainWindow(QMainWindow):
 
     def staging_complete(self, results):
         self.results = results
+        if any(result.outcome == "CANCELLED" for result in results):
+            # stage_rows checks exclusions before cancellation. Replay the same
+            # interruption boundary, independent of thread timing or machine speed.
+            cutoff = next(result.position for result in results if result.outcome == "CANCELLED")
+            setup = self.run_command.rsplit("\nresults =", 1)[0]
+            self.run_command = setup + (
+                f"\ncancellation = (i >= {cutoff} for i in range(len(frame)) if i not in excluded)\n"
+                "results = stage_rows(frame, mappings, status_mapping, excluded, cancelled=lambda: next(cancellation))"
+            )
+            self.log_command("Replay cancelled run", self.run_command)
         self.model.set_results(results)
         counts = {outcome: sum(r.outcome == outcome for r in results)
                   for outcome in ("OK", "ERROR", "SKIPPED", "CANCELLED")}
@@ -721,6 +1072,8 @@ class MainWindow(QMainWindow):
             self.save_export(path, self.export_mode.currentIndex() == 1)
 
     def save_export(self, path, detailed=False):
+        self.log_command("Export CSV", self.run_command +
+                         f"\nexport_frame(results, detailed={detailed!r}).to_csv({str(Path(path).resolve())!r}, index=False)")
         try:
             export_frame(self.results, detailed).to_csv(path, index=False)
         except Exception as exc:

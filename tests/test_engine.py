@@ -65,6 +65,54 @@ class MappingTests(unittest.TestCase):
         expression = Expression("status.NA if is_missing(size) else int(size)", ("size",))
         self.assertEqual(expression.evaluate(row), -2)
 
+    def test_empty_cells_propagate_unknown_through_user_logic(self):
+        sources = (
+            "size", "col['size']", "int(size)", "float(size)", "bool(size)",
+            "str(size)", "status.YES if size > 2 else status.NO", "not size",
+            "size > 2 and other > 0", "other / size", "size // other", "other % size",
+            "round(size, 1)", "abs(size)", "min(size, other)", "max(other, size)",
+            "min(size)", "size in (1, 2)", "2 in (size,)", "size + 1", "-size",
+        )
+        for empty in (pd.NA, None, float("nan"), "", "  "):
+            row = pd.Series({"size": empty, "other": 2}, dtype=object)
+            for source in sources:
+                with self.subTest(empty=repr(empty), source=source):
+                    compiled, errors = compile_mappings({"primary_size": source}, row.index)
+                    self.assertFalse(errors)
+                    patient, errors = patient_from_row(row, compiled, StatusMapping())
+                    self.assertFalse(errors)
+                    self.assertTrue(patient.primary_size.is_unknown())
+
+    def test_explicit_missing_rules_and_unused_branches_take_priority(self):
+        row = pd.Series({"size": pd.NA, "other": 2}, dtype=object)
+        cases = (
+            ("status.NA if is_missing(size) else float(size)", -2),
+            ("0 if is_missing(col['size']) else int(col['size'])", 0),
+            ("status.YES if other > 0 else int(size)", 1),
+            ("False and size", 0), ("True or size", 1), ("status.UNSET", -3),
+        )
+        for source, expected in cases:
+            with self.subTest(source=source):
+                compiled, _ = compile_mappings({"primary_size": source}, row.index)
+                patient, errors = patient_from_row(row, compiled, StatusMapping())
+                self.assertFalse(errors)
+                self.assertEqual(patient.primary_size(), expected)
+        compiled, _ = compile_mappings({"primary_size": "int(size)"}, row.index)
+        patient, errors = patient_from_row(row, compiled, StatusMapping(missing=-2))
+        self.assertFalse(errors)
+        self.assertTrue(patient.primary_size.is_na())
+        self.assertTrue(patient.has_dist_met.is_unknown())
+
+    def test_missing_cells_do_not_suppress_unrelated_errors(self):
+        row = pd.Series({"size": pd.NA, "bad": "not a number", "other": 2}, dtype=object)
+        for source in ("int(bad) if is_missing(size) else 2", "other / 0 + size",
+                       "1 / 0 if is_missing(size) else 2"):
+            with self.subTest(source=source):
+                compiled, _ = compile_mappings({"primary_size": source}, row.index)
+                _, errors = patient_from_row(row, compiled, StatusMapping())
+                self.assertTrue(errors)
+                self.assertIn("primary_size", errors[0])
+
     def test_names_and_expression_restrictions(self):
         row = pd.Series({"status": 3, "class": 4, "some field": 5})
         for column in row.index:
@@ -83,15 +131,16 @@ class MappingTests(unittest.TestCase):
         patient, errors = patient_from_row(row, compiled, StatusMapping())
         self.assertFalse(errors)
         self.assertEqual(patient.primary_size(), 2)
-        self.assertTrue(patient.has_dist_met.is_unset())
+        self.assertTrue(patient.has_dist_met.is_unknown())
         compiled, _ = compile_mappings({"primary_size": "unused"}, row.index)
         self.assertIn("bad", patient_from_row(row, compiled, StatusMapping())[1][0])
 
     def test_unmapped_defaults_are_independent_objects(self):
         patient, _ = patient_from_row(pd.Series(dtype=object), {}, StatusMapping())
         other, _ = patient_from_row(pd.Series(dtype=object), {}, StatusMapping())
+        self.assertTrue(all(getattr(patient, name).is_unknown() for name in PATIENT_FIELDS))
         patient.has_dist_met.set(1)
-        self.assertTrue(other.has_dist_met.is_unset())
+        self.assertTrue(other.has_dist_met.is_unknown())
 
 
 class StagingTests(unittest.TestCase):
@@ -121,6 +170,19 @@ class StagingTests(unittest.TestCase):
         self.assertIn("primary_size", results[0].error)
         mappings["primary_size"] = "not_valid +"
         self.assertIn("Mapping errors", stage_rows(frame, mappings)[0].error)
+
+    def test_empty_cells_in_conditions_stage_and_export_unknown(self):
+        frame = pd.DataFrame({"size": [pd.NA, "", 3], "known": [True, True, True]})
+        mappings = {"has_known_primary": "known", "primary_size": "size",
+                    "has_dist_met": "status.YES if int(size) > 5 else status.NO"}
+        results = stage_rows(frame, mappings)
+        self.assertEqual([r.outcome for r in results], ["OK", "OK", "OK"])
+        self.assertTrue(results[0].patient.has_dist_met.is_unknown())
+        self.assertTrue(results[1].patient.primary_size.is_unknown())
+        self.assertTrue(results[2].patient.has_dist_met.is_no())
+        exported = export_frame(results, detailed=True)
+        self.assertEqual(exported.has_dist_met.tolist(), [-1, -1, 0])
+        self.assertEqual(exported.primary_size.tolist(), [-1, -1, 3])
 
     def test_stage_api_exception_is_reported_and_retains_nodes(self):
         frame = pd.DataFrame({"positive": [1]})
