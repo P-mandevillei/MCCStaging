@@ -8,7 +8,7 @@ class Stage:
     if not isinstance(path, bool):
       raise ValueError(f"path should be a boolean (true for pathological stage, false for clinical stage), but you supplied {path}")
     self.__path = path
-    if stage not in ["I", "IIA", "IIB", "III", "IV"]:
+    if stage not in ["I", "IIA", "IIB", "III", "IIIA", "IIIB", "IV"]:
       raise ValueError(f"stage should be one of I, IIA, IIB, III, IV, but you supplied {stage}")
     self.__stage = stage
     return self
