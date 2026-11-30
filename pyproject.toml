@@ -11,3 +11,8 @@ dependencies = [
     "PySide6>=6.8,<6.10; sys_platform == 'linux' and python_version < '3.14'",
     "PySide6>=6.8,<7; sys_platform != 'linux' or python_version >= '3.14'",
 ]
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.22.3",
+]
