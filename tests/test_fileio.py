@@ -1,13 +1,18 @@
 import csv
+import json
 from pathlib import Path
 import tempfile
 import unittest
 
+import pandas as pd
+
 from Patient import Patient, PatientStatus
-from mcc_ui.engine import PATIENT_FIELDS, RowResult, StatusMapping, decision_trace, export_records
+from mcc_ui.engine import (
+    PATIENT_FIELDS, RowResult, StatusMapping, convert_column, decision_trace, export_frame, export_records, read_csv, stage_rows,
+)
 from mcc_ui.fileio import (
-    read_datatypes, read_results, read_rules, resolve_datatypes, resolve_rules,
-    save_datatypes, save_results, save_rules,
+    ANALYSIS_FILES, read_analysis, read_datatypes, read_results, read_rules, resolve_datatypes, resolve_rules,
+    save_analysis, save_datatypes, save_results, save_rules,
 )
 
 
@@ -132,6 +137,21 @@ def map_patient(row):
         self.assertEqual(record["n2"], "")
         self.assertEqual(record["has_dist_met"], "-1")
 
+    def test_detailed_results_preserve_integer_and_float_patient_types(self):
+        values = {name: PatientStatus(PatientStatus.UNKNOWN) for name in PATIENT_FIELDS}
+        values.update(slnb_pos=PatientStatus(0.0), primary_size=PatientStatus(2.0))
+        results = [RowResult(0, patient=Patient(**values), stage_type="Clinical", stage_number="I", outcome="OK")]
+        path = self.root / "results.csv"
+        save_results(path, results, detailed=True)
+        original = path.read_bytes()
+        imported = read_results(path).results
+        self.assertIsInstance(imported[0].patient.slnb_pos(), float)
+        self.assertIsInstance(imported[0].patient.primary_size(), float)
+        self.assertIsInstance(imported[0].patient.has_dist_met(), int)
+        pd.testing.assert_frame_equal(export_frame(imported, True), export_frame(results, True))
+        save_results(path, imported, detailed=True)
+        self.assertEqual(path.read_bytes(), original)
+
     def test_results_reject_duplicate_identities_and_malformed_values(self):
         path = self.root / "bad.csv"
         for source in ("source_row,stage_type\n1,Clinical\n1,Clinical\n",
@@ -140,6 +160,129 @@ def map_patient(row):
                 path.write_text(source, encoding="utf-8")
                 with self.assertRaises(ValueError):
                     read_results(path)
+
+    def test_id_mapping_round_trip_in_expressions_and_scripts(self):
+        path = self.root / "rules.py"
+        mappings = {"id": "col['record']", "primary_size": "2"}
+        for source in (None, "def primary_size(row):\n    return 2\n"):
+            with self.subTest(script=source is not None):
+                save_rules(path, mappings, source=source)
+                profile = read_rules(path)
+                self.assertEqual(profile.mappings["id"], mappings["id"])
+                resolved, warnings = resolve_rules(profile, ["record"])
+                self.assertEqual(resolved["id"], mappings["id"])
+                self.assertFalse(warnings)
+                resolved, warnings = resolve_rules(profile, [])
+                self.assertEqual(resolved["id"], "")
+                self.assertIn("row number", warnings[0])
+
+    def test_ids_round_trip_in_both_result_formats_and_legacy_fallback(self):
+        path = self.root / "results.csv"
+        results = [RowResult(0, id="001", stage_type="Clinical", stage_number="I", outcome="OK"),
+                   RowResult(1, id="patient-B", outcome="SKIPPED")]
+        for detailed in (False, True):
+            with self.subTest(detailed=detailed):
+                save_results(path, results, detailed)
+                imported = read_results(path)
+                self.assertTrue(imported.has_ids)
+                self.assertEqual([r.row_id for r in imported.results], ["001", "patient-B"])
+        path.write_text("stage_type,stage_number\nClinical,I\nPathological,IV\n", encoding="utf-8")
+        imported = read_results(path)
+        self.assertFalse(imported.has_ids)
+        self.assertEqual([r.row_id for r in imported.results], ["1", "2"])
+
+    def make_analysis(self, path, source=None):
+        raw = read_csv(str(Path(__file__).resolve().parents[1] / "examples" / "sample_patients.csv"))
+        raw["record"] = pd.Series(["001", "002", "003", "004", "005"], dtype="string")
+        datatypes = dict.fromkeys(raw.columns, "Auto")
+        frame = pd.DataFrame({name: convert_column(raw[name], datatypes[name]) for name in raw.columns})
+        mappings = {name: f"col[{name!r}]" for name in raw.columns if name in PATIENT_FIELDS}
+        mappings["id"] = "col['record']"
+        status = StatusMapping(missing=-2)
+        results = stage_rows(frame, mappings, status, {1}, script=source, id_source=raw)
+        save_analysis(path, raw, datatypes, mappings, results, status, source,
+                      hidden_rows={1}, skip_hidden=True, selected_position=2)
+        return raw, datatypes, mappings, status, results
+
+    def test_analysis_folder_round_trip_is_portable_and_reproduces_results(self):
+        original = self.root / "analysis"
+        raw, datatypes, mappings, status, results = self.make_analysis(original)
+        self.assertEqual({path.name for path in original.iterdir()}, set(ANALYSIS_FILES))
+        moved = self.root / "moved analysis"
+        original.rename(moved)
+        analysis = read_analysis(moved)
+        pd.testing.assert_frame_equal(analysis.raw, raw)
+        self.assertEqual(analysis.datatypes, datatypes)
+        self.assertEqual(analysis.rules.mappings["id"], mappings["id"])
+        self.assertEqual(analysis.rules.status_mapping, status)
+        self.assertEqual(analysis.hidden_rows, {1})
+        self.assertTrue(analysis.skip_hidden)
+        self.assertTrue(analysis.results_attached)
+        self.assertEqual(analysis.selected_position, 2)
+        self.assertEqual(export_records(analysis.results, True), export_records(results, True))
+        rerun = stage_rows(analysis.frame, analysis.rules.mappings, analysis.rules.status_mapping,
+                           analysis.hidden_rows, id_source=analysis.raw)
+        self.assertEqual(export_records(rerun, True), export_records(results, True))
+
+    def test_analysis_script_round_trip_does_not_execute_code_on_read(self):
+        marker = self.root / "marker.txt"
+        source = (f"with open({str(marker)!r}, 'w') as marker:\n    marker.write('executed')\n"
+                  "def primary_size(row):\n    return row['primary_size']\n"
+                  "def has_known_primary(row):\n    return row['has_known_primary']\n")
+        folder = self.root / "script-analysis"
+        *_, results = self.make_analysis(folder, source)
+        marker.unlink()  # Staging above executes the script; reading must not.
+        analysis = read_analysis(folder)
+        self.assertFalse(marker.exists())
+        self.assertIn(source.strip(), analysis.rules.source)
+        self.assertEqual(analysis.rules.mappings["id"], "col['record']")
+        self.assertEqual(export_records(analysis.results, True), export_records(results, True))
+
+    def test_analysis_export_keeps_existing_folder_and_cleans_up_failure(self):
+        folder = self.root / "analysis"
+        raw, datatypes, mappings, status, results = self.make_analysis(folder)
+        before = {path.name: path.read_bytes() for path in folder.iterdir()}
+        with self.assertRaises(FileExistsError):
+            save_analysis(folder, raw, datatypes, mappings, results, status)
+        self.assertEqual({path.name: path.read_bytes() for path in folder.iterdir()}, before)
+        destination = self.root / "invalid"
+        with self.assertRaises(ValueError):
+            save_analysis(destination, raw, datatypes, mappings, results, status, hidden_rows={999})
+        self.assertFalse(destination.exists())
+        self.assertFalse(list(self.root.glob(".mcc-analysis-*")))
+
+    def test_analysis_preserves_results_that_are_separate_from_source(self):
+        raw, datatypes, mappings, status, _ = self.make_analysis(self.root / "original")
+        results = [RowResult(99, id="unrelated", stage_type="Clinical", stage_number="IV", outcome="OK")]
+        folder = self.root / "detached"
+        save_analysis(folder, raw, datatypes, mappings, results, status,
+                      results_attached=False, skip_hidden=False)
+        analysis = read_analysis(folder)
+        self.assertFalse(analysis.results_attached)
+        self.assertFalse(analysis.skip_hidden)
+        self.assertEqual(analysis.results[0].position, 99)
+        self.assertEqual(analysis.results[0].row_id, "unrelated")
+
+    def test_analysis_rejects_incomplete_or_conflicting_files_and_invalid_settings(self):
+        folder = self.root / "analysis"
+        self.make_analysis(folder)
+        staging = folder / "staging_results.csv"
+        original = staging.read_bytes()
+        staging.unlink()
+        with self.assertRaisesRegex(ValueError, "missing.*staging_results"):
+            read_analysis(folder)
+        staging.write_bytes(original.replace(b"Clinical,I", b"Clinical,IV", 1))
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            read_analysis(folder)
+        staging.write_bytes(original)
+        manifest = folder / "analysis.json"
+        settings = json.loads(manifest.read_text(encoding="utf-8"))
+        for key, value in (("version", 2), ("hidden_rows", [0]), ("skip_hidden", "yes"),
+                           ("results_attached", 1), ("selected_source_row", 999)):
+            with self.subTest(key=key):
+                manifest.write_text(json.dumps({**settings, key: value}), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    read_analysis(folder)
 
 
 if __name__ == "__main__":

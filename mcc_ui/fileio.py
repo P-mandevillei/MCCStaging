@@ -9,11 +9,14 @@ import json
 import math
 from pathlib import Path
 from pprint import pformat
+from tempfile import TemporaryDirectory
+
+import pandas as pd
 
 from Patient import Patient, PatientStatus
 from .engine import (
-    DATATYPES, PATIENT_FIELDS, RESERVED, STATUS_CODES, Expression, RowResult,
-    StatusMapping, decision_trace, export_columns, export_records, validate_script,
+    DATATYPES, MAPPING_FIELDS, PATIENT_FIELDS, RESERVED, STATUS_CODES, Expression, RowResult,
+    StatusMapping, convert_column, decision_trace, export_columns, export_records, read_csv, validate_script,
 )
 
 
@@ -30,6 +33,28 @@ class ImportedResults:
     results: list[RowResult]
     has_source_rows: bool
     warnings: list[str] = field(default_factory=list)
+    has_ids: bool = False
+
+
+@dataclass
+class AnalysisFolder:
+    source_path: Path
+    raw: pd.DataFrame
+    frame: pd.DataFrame
+    datatypes: dict[str, str]
+    rules: RuleProfile
+    results: list[RowResult]
+    hidden_rows: set[int]
+    skip_hidden: bool
+    results_attached: bool
+    selected_position: int | None
+    warnings: list[str] = field(default_factory=list)
+
+
+ANALYSIS_FILES = (
+    "source.csv", "datatypes.json", "mapping_rules.py", "staging_results.csv",
+    "detailed_results.csv", "analysis.json",
+)
 
 
 def read_datatypes(path):
@@ -68,12 +93,20 @@ def read_rules(path):
     if any(isinstance(node, ast.FunctionDef) and node.name in ("map_patient", *PATIENT_FIELDS)
            for node in tree.body):
         validate_script(source)
-        options = {}
+        options, mappings = {}, {}
         for node in tree.body:
             if (isinstance(node, ast.Assign) and len(node.targets) == 1
                     and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "STATUS_MAPPING"):
                 options = ast.literal_eval(node.value)
-        return RuleProfile({}, _status_mapping(options), source=source)
+            if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "ID_MAPPING"):
+                expression = ast.literal_eval(node.value)
+                if not isinstance(expression, str):
+                    raise ValueError("ID_MAPPING must be an expression string.")
+                if expression.strip():
+                    rule_columns(expression)
+                mappings["id"] = expression
+        return RuleProfile(mappings, _status_mapping(options), source=source)
     settings = {}
     for node in tree.body:
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
@@ -90,8 +123,8 @@ def read_rules(path):
     if not isinstance(mappings, dict) or any(not isinstance(k, str) or not isinstance(v, str)
                                              for k, v in mappings.items()):
         raise ValueError("MAPPINGS must be a dictionary of Patient field names and expression strings.")
-    warnings = [f"Ignored unrecognized Patient field: {name}." for name in mappings if name not in PATIENT_FIELDS]
-    mappings = {name: value for name, value in mappings.items() if name in PATIENT_FIELDS}
+    warnings = [f"Ignored unrecognized Patient field: {name}." for name in mappings if name not in MAPPING_FIELDS]
+    mappings = {name: value for name, value in mappings.items() if name in MAPPING_FIELDS}
     for name, expression in mappings.items():
         if expression.strip():
             try:
@@ -115,12 +148,17 @@ def save_rules(path, mappings, status_mapping=StatusMapping(), source=None):
         validate_script(source)
         # Persist the current conversion settings as well as the script body.
         options = {name: getattr(status_mapping, name) for name in ("true", "false", "missing")}
-        existing = None
+        existing, existing_id = None, None
         for node in ast.parse(source).body:
             if (isinstance(node, ast.Assign) and len(node.targets) == 1
                     and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "STATUS_MAPPING"):
                 existing = ast.literal_eval(node.value)
+            if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "ID_MAPPING"):
+                existing_id = ast.literal_eval(node.value)
         text = source if existing == options else source.rstrip() + f"\n\nSTATUS_MAPPING = {options!r}\n"
+        if existing_id != mappings.get("id", ""):
+            text = text.rstrip() + f"\n\nID_MAPPING = {mappings.get('id', '')!r}\n"
         Path(path).write_text(text, encoding="utf-8")
         return
     options = {name: getattr(status_mapping, name) for name in ("true", "false", "missing")}
@@ -134,7 +172,7 @@ def save_rules(path, mappings, status_mapping=StatusMapping(), source=None):
 
 def resolve_rules(profile, columns):
     available = set(columns)
-    mappings = dict.fromkeys(PATIENT_FIELDS, "")
+    mappings = dict.fromkeys(MAPPING_FIELDS, "")
     warnings = list(profile.warnings)
     if profile.source:
         references = set()
@@ -150,6 +188,10 @@ def resolve_rules(profile, columns):
         if references - available:
             warnings.append("Script columns absent from this CSV are treated as empty: " +
                             ", ".join(sorted(references - available)) + ".")
+        if "id" in profile.mappings:
+            id_mappings, id_warnings = resolve_rules(RuleProfile({"id": profile.mappings["id"]}), columns)
+            mappings["id"] = id_mappings["id"]
+            warnings.extend(id_warnings)
         return mappings, warnings
     for name, expression in profile.mappings.items():
         try:
@@ -161,20 +203,26 @@ def resolve_rules(profile, columns):
             warnings.append(f"{name}: expression needs correction ({exc}).")
             continue
         if missing:
-            warnings.append(f"{name}: absent columns {', '.join(sorted(missing))}; using status.UNKNOWN.")
-            mappings[name] = "status.UNKNOWN"
+            fallback = "row number" if name == "id" else "status.UNKNOWN"
+            warnings.append(f"{name}: absent columns {', '.join(sorted(missing))}; using {fallback}.")
+            mappings[name] = "" if name == "id" else "status.UNKNOWN"
         else:
             mappings[name] = expression
     return mappings, warnings
 
 
-def _number(value, context):
+def _number(value, context, *, preserve_float=False):
     try:
         number = float(value)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{context}: expected a numeric value, got {value!r}.") from exc
     if not math.isfinite(number):
         raise ValueError(f"{context}: expected a finite number.")
+    # CSV distinguishes the exported integer 0 from the floating-point 0.0.
+    # Preserve that distinction for Patient values, while source_row continues
+    # accepting whole-valued forms such as 1.0 as an integer row identity.
+    if preserve_float and ("." in value or "e" in value.lower()):
+        return number
     return int(number) if number.is_integer() else number
 
 
@@ -191,6 +239,7 @@ def read_results(path):
         if missing:
             warnings.append("Missing result columns use empty/UNKNOWN values; charts require all 14 node values.")
         has_source_rows = "source_row" in columns
+        has_ids = "id" in columns
         for index, raw in enumerate(reader):
             if None in raw:
                 raise ValueError(f"CSV row {index + 2} has more values than column headers.")
@@ -216,8 +265,9 @@ def read_results(path):
             if outcome not in ("OK", "ERROR", "SKIPPED", "CANCELLED", "UNKNOWN"):
                 raise ValueError(f"CSV row {index + 2}: unrecognized outcome {outcome!r}.")
             result = RowResult(source - 1, stage_type=kind, stage_number=stage, outcome=outcome, error=error)
+            result.id = raw["id"] if row.get("id") else None
             if any(row.get(name) for name in PATIENT_FIELDS):
-                values = {name: PatientStatus(_number(row[name], f"CSV row {index + 2}, {name}"))
+                values = {name: PatientStatus(_number(row[name], f"CSV row {index + 2}, {name}", preserve_float=True))
                           if row.get(name) else PatientStatus(PatientStatus.UNKNOWN) for name in PATIENT_FIELDS}
                 result.patient = Patient(**values)
             nodes = []
@@ -236,7 +286,7 @@ def read_results(path):
                         raise ValueError(f"CSV row {index + 2}: invalid visited_nodes list.")
                     result.visited.append(int(value))
             results.append(result)
-    return ImportedResults(results, has_source_rows, warnings)
+    return ImportedResults(results, has_source_rows, warnings, has_ids)
 
 
 def save_results(path, results, detailed=False):
@@ -244,3 +294,76 @@ def save_results(path, results, detailed=False):
         writer = csv.DictWriter(stream, fieldnames=export_columns(detailed))
         writer.writeheader()
         writer.writerows(export_records(results, detailed))
+
+
+def read_analysis(path):
+    """Validate an entire portable analysis without executing mapping scripts."""
+    folder = Path(path).resolve()
+    missing = [name for name in ANALYSIS_FILES if not (folder / name).is_file()]
+    if missing:
+        raise ValueError("Analysis folder is missing: " + ", ".join(missing) + ".")
+    settings = json.loads((folder / "analysis.json").read_text(encoding="utf-8-sig"))
+    if (not isinstance(settings, dict) or type(settings.get("version")) is not int
+            or settings["version"] != 1):
+        raise ValueError("Unsupported analysis folder version; expected version 1.")
+    raw = read_csv(str(folder / "source.csv"))
+    datatypes, warnings = resolve_datatypes(read_datatypes(folder / "datatypes.json"), raw.columns)
+    rules = read_rules(folder / "mapping_rules.py")
+    rules.mappings, rule_warnings = resolve_rules(rules, raw.columns)
+    warnings.extend(rule_warnings)
+    rules.warnings = []  # Already included in the folder's combined warnings.
+    frame = pd.DataFrame({name: convert_column(raw[name], datatypes[name]) for name in raw.columns})
+    hidden = settings.get("hidden_rows")
+    if (not isinstance(hidden, list) or any(type(row) is not int or not 1 <= row <= len(raw) for row in hidden)
+            or len(hidden) != len(set(hidden))):
+        raise ValueError("Analysis hidden_rows must be unique source row numbers within the CSV.")
+    for option in ("skip_hidden", "results_attached"):
+        if type(settings.get(option)) is not bool:
+            raise ValueError(f"Analysis {option} must be true or false.")
+    selected = settings.get("selected_source_row")
+    if selected is not None and (type(selected) is not int or not 1 <= selected <= len(raw)):
+        raise ValueError("Analysis selected_source_row must be a source row number or null.")
+    detailed = read_results(folder / "detailed_results.csv")
+    staging = read_results(folder / "staging_results.csv")
+    if export_records(detailed.results) != export_records(staging.results):
+        raise ValueError("The staging-only and detailed results do not match.")
+    if settings["results_attached"] and (
+            not detailed.has_source_rows or any(result.position >= len(raw) for result in detailed.results)):
+        raise ValueError("Analysis results refer to source rows outside the CSV.")
+    warnings.extend(detailed.warnings)
+    return AnalysisFolder(
+        folder / "source.csv", raw, frame, datatypes, rules, detailed.results,
+        {row - 1 for row in hidden}, settings["skip_hidden"], settings["results_attached"],
+        selected - 1 if selected is not None else None, warnings,
+    )
+
+
+def save_analysis(path, raw, datatypes, mappings, results, status_mapping=StatusMapping(), source=None,
+                  *, hidden_rows=(), skip_hidden=True, results_attached=True, selected_position=None):
+    """Publish a complete snapshot in a new folder; leave existing folders intact."""
+    destination = Path(path).resolve()
+    if destination.exists():
+        raise FileExistsError("The analysis folder already exists. Choose a new folder name.")
+    if not len(raw.columns) or not results:
+        raise ValueError("Load a source CSV and generate or import results before exporting an analysis.")
+    settings = {
+        "version": 1,
+        "hidden_rows": [row + 1 for row in sorted(hidden_rows)],
+        "skip_hidden": skip_hidden,
+        "results_attached": results_attached,
+        "selected_source_row": selected_position + 1 if selected_position is not None else None,
+    }
+    # Stage all files beside the destination so failed exports cannot leave a
+    # partially written analysis, and the final rename stays on the same volume.
+    with TemporaryDirectory(prefix=".mcc-analysis-", dir=destination.parent) as temporary:
+        folder = Path(temporary) / "analysis"
+        folder.mkdir()
+        raw.to_csv(folder / "source.csv", index=False, encoding="utf-8")
+        save_datatypes(folder / "datatypes.json", datatypes)
+        save_rules(folder / "mapping_rules.py", mappings, status_mapping, source)
+        save_results(folder / "staging_results.csv", results)
+        save_results(folder / "detailed_results.csv", results, detailed=True)
+        (folder / "analysis.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+        read_analysis(folder)
+        folder.rename(destination)
+    return destination

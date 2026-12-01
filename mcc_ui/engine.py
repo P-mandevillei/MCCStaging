@@ -21,6 +21,24 @@ from MccStagingFlowchart import MccStagingFlowchart
 
 
 PATIENT_FIELDS = tuple(inspect.signature(Patient).parameters)
+MAPPING_FIELDS = ("id", *PATIENT_FIELDS)
+FIELD_LABELS = {
+    "has_dist_met": "Distant metastases?",
+    "dist_met_path_confirmed": "Distant mets confirmed by pathology?",
+    "has_in_transit_met": "In-transit metastases?",
+    "in_transit_met_path_confirmed": "In-transit mets confirmed by pathology?",
+    "slnb_performed_success": "SLNB performed successfully?",
+    "slnb_pos": "SLNB positive?",
+    "lnd_performed_success": "LND performed successfully?",
+    "lnd_pos": "LND positive?",
+    "other_ln_bx_performed_success": "Other node biopsy performed?",
+    "other_ln_bx_pos": "Other node biopsy positive?",
+    "has_known_primary": "Known primary site?",
+    "image_ln_pos": "Node positive on imaging?",
+    "palp_ln_pos": "Node positive on clinical exam?",
+    "deep_penetration": "Invades locally?",
+    "primary_size": "Primary tumor size (cm)",
+}
 STATUS_CODES = {name: getattr(PatientStatus, name) for name in
                 ("YES", "NO", "UNKNOWN", "NA", "UNSET")}
 DATATYPES = ("Auto", "Text", "Number", "Integer", "Boolean")
@@ -411,12 +429,24 @@ class RowResult:
     nodes: list[bool | None] | None = None
     visited: list[int] = field(default_factory=list)
     terminal: str = ""
+    id: str | None = None
+
+    @property
+    def row_id(self) -> str:
+        return self.id if self.id is not None else str(self.position + 1)
+
+
+def row_identifier(row, expression, position):
+    """IDs retain text and bypass PatientStatus/boolean conversions."""
+    value = expression.evaluate(row) if expression else None
+    return str(position + 1) if is_missing(value) else str(value)
 
 
 def stage_rows(frame: pd.DataFrame, mappings: dict[str, str], status_mapping=StatusMapping(),
                excluded: set[int] | None = None,
                progress: Callable[[int, int], None] | None = None,
-               cancelled: Callable[[], bool] | None = None, script: str | None = None) -> list[RowResult]:
+               cancelled: Callable[[], bool] | None = None, script: str | None = None,
+               id_source: pd.DataFrame | None = None) -> list[RowResult]:
     expressions, compilation_errors = compile_mappings(mappings, frame.columns)
     program = None
     if script is not None:
@@ -425,10 +455,23 @@ def stage_rows(frame: pd.DataFrame, mappings: dict[str, str], status_mapping=Sta
             program = MappingProgram(script)
         except Exception as exc:
             compilation_errors["script"] = f"{type(exc).__name__}: {exc}"
+    id_source = frame if id_source is None else id_source
+    id_expression = None
+    if mappings.get("id", "").strip():
+        try:
+            id_expression = Expression(mappings["id"], tuple(id_source.columns))
+        except (ValueError, SyntaxError) as exc:
+            compilation_errors["id"] = str(exc)
     results = []
     for position in range(len(frame)):
         result = RowResult(position)
         results.append(result)
+        id_error = ""
+        if id_expression:
+            try:
+                result.id = row_identifier(id_source.iloc[position], id_expression, position)
+            except Exception as exc:
+                id_error = f"id: {exc}"
         if position in (excluded or set()):
             result.outcome = "SKIPPED"
             result.error = "Hidden row excluded from this run"
@@ -441,6 +484,8 @@ def stage_rows(frame: pd.DataFrame, mappings: dict[str, str], status_mapping=Sta
                                    else patient_from_row(frame.iloc[position], expressions, status_mapping))
                 result.patient = patient
                 errors = [f"{name}: {error}" for name, error in compilation_errors.items()] + errors
+                if id_error:
+                    errors.append(id_error)
                 if errors:
                     raise ValueError("Mapping errors:\n" + "\n".join(errors))
                 # Call the original API for every successfully mapped patient.
@@ -475,7 +520,7 @@ def export_records(results: list[RowResult], detailed=False) -> list[dict]:
         stage_type = result.stage_type if result.outcome == "OK" else result.outcome
         if result.outcome == "ERROR":
             stage_type += ": " + result.error
-        record = {"stage_type": stage_type, "stage_number": result.stage_number}
+        record = {"id": result.row_id, "stage_type": stage_type, "stage_number": result.stage_number}
         if detailed:
             record.update(source_row=result.position + 1, outcome=result.outcome, error=result.error)
             record.update({name: getattr(result.patient, name)() if result.patient else None
@@ -488,7 +533,7 @@ def export_records(results: list[RowResult], detailed=False) -> list[dict]:
 
 
 def export_columns(detailed=False):
-    columns = ["stage_type", "stage_number"]
+    columns = ["id", "stage_type", "stage_number"]
     if detailed:
         columns += ["source_row", "outcome", "error", *PATIENT_FIELDS,
                     *(f"n{i}" for i in range(1, 15)), "visited_nodes"]

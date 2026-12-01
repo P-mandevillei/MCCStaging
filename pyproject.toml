@@ -1,7 +1,7 @@
 [project]
 name = "mcc-staging"
-version = "0.1.0"
-description = "Add your description here"
+version = "0.1.1"
+description = "Merkel Cell Carcinoma Auto-Staging Workbench"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

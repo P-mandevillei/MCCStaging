@@ -1,7 +1,7 @@
 [Setup]
 AppId=MCCStagingWorkbench
 AppName=MCC Staging Workbench
-AppVersion=0.1.0
+AppVersion=0.1.1
 DefaultDirName={localappdata}\Programs\MCCStaging
 PrivilegesRequired=lowest
 OutputDir=dist\installer

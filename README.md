@@ -13,6 +13,22 @@ uv run python main.py
 uv run python main.py examples/sample_patients.csv
 ```
 
+On macOS, open Terminal in the downloaded project folder and run:
+
+```bash
+bash run_macos.command
+# Optionally open a CSV at startup:
+bash run_macos.command "/path/to/patients.csv"
+```
+
+The launcher reuses uv if installed, or downloads it using the
+[official uv installer](https://docs.astral.sh/uv/getting-started/installation/).
+uv prepares Python and the app dependencies automatically. The first launch
+requires an internet connection and may take a few minutes. Subsequent launches
+reuse the installed environment. Keep the complete project folder together.
+To launch by double-clicking in Finder, first run `chmod +x run_macos.command`
+in Terminal, then double-click `run_macos.command`.
+
 Python 3.12+ and PySide6 6.8+ are required. You can also install the dependencies
 from `pyproject.toml` into an environment and run `python -m mcc_ui`.
 
@@ -44,6 +60,10 @@ Close a pane with its × button and restore it from **Panes** on the toolbar.
    expression to add conditions or combine columns. The value beside each field
    previews the selected row. “Match columns” is useful for the
    supplied sample CSV. Clearing a field defaults it to `status.UNKNOWN`.
+   Map **id** to the column identifying each patient; its original text is
+   preserved, including leading zeros. An empty mapping or ID uses the data row
+   number. Field labels use readable questions; hover over a label to see its
+   internal field name, which is still used in mapping scripts and exports.
 3. **Hide irrelevant rows.** Select rows in the table and click “Hide rows.”
    “Show all” restores them. Hidden rows are excluded when “Skip hidden” is
    checked. Uncheck it to stage the entire CSV.
@@ -61,6 +81,10 @@ Close a pane with its × button and restore it from **Panes** on the toolbar.
 The bottom panel also has a Run output log and an All results table. Selecting
 an All results entry opens that row's diagnostics, including hidden/skipped rows.
 Row numbers refer to the CSV's data rows, starting at 1 (excluding the header).
+Selected results and the All results table display the mapped **id**. Both export
+formats include an `id` column. Imported results with IDs match the current
+source by ID, including reordered or partial files; ambiguous or unmatched IDs
+remain separate. Results without an `id` column use row numbers.
 
 **Run output** also records complete Python snippets for importing, changing
 datatypes or mappings, excluding rows, staging, and exporting. Each snippet
@@ -77,12 +101,24 @@ file again, so keep the input file unchanged to reproduce the same results.
 
 The **File** menu groups all transfers without adding controls to the panes:
 
+- **Analysis folder → Export folder:** choose a parent directory to create a new
+  `<source>_analysis` folder containing `source.csv`, `datatypes.json`,
+  `mapping_rules.py`, `staging_results.csv`, `detailed_results.csv`, and
+  `analysis.json`. Export is available once a source CSV and current results are
+  loaded. The source is a snapshot of the loaded data; the metadata preserves
+  hidden rows, the Skip hidden setting, result-to-source links, and the selected
+  source row. Existing folders are kept; subsequent exports get a numbered suffix.
+- **Analysis folder → Import folder:** select that folder to restore the entire
+  analysis, including saved diagnostics and charts. You can move the folder or
+  share it with another workbench installation; the original CSV path is not
+  needed. All files are validated before replacing the current session. Auto-stage
+  reruns the restored settings; import itself restores the saved results.
 - **Datatypes → Import / Export:** JSON mapping column names to Auto, Text,
   Number, Integer or Boolean. Import matches names, ignores absent columns, and
   uses Auto for source columns absent from the settings file. A profile loaded
   before a source CSV is applied when that CSV is opened.
 - **Mapping rules → Import / Export:** editable `.py` files. Simple files contain
-  `MAPPINGS = {"primary_size": "col['size']", ...}` and an optional
+  `MAPPINGS = {"id": "col['record']", "primary_size": "col['size']", ...}` and an optional
   `STATUS_MAPPING = {"true": 1, "false": 0, "missing": -1}`. Missing Patient fields
   default to UNKNOWN. Expressions referencing columns absent from the source CSV
   are replaced with `status.UNKNOWN`, with a report in Run output.
@@ -134,6 +170,8 @@ are not an isolation sandbox.
 The mapping pane shows the active script and its computed field values. **View
 script** displays the source; **Clear mappings** returns to expression editing.
 Export preserves the complete Python source and current status conversions.
+For full scripts, the optional `ID_MAPPING = "col['record']"` assignment stores
+the separate index mapping; it remains editable in the mapping pane.
 An example combining both function styles is in `examples/mapping_rules.py`.
 
 ## Expressions and status values
@@ -217,7 +255,7 @@ the string is nonempty.
 Both formats contain **every source row in its original order**, including
 unsuccessful, hidden/skipped and cancelled rows. No dataframe index is written.
 
-- **Staging only:** exactly `stage_type` and `stage_number`. Successful types are
+- **Staging only:** `id`, `stage_type` and `stage_number`. Successful types are
   Clinical or Pathological. Stage numbers retain API labels such as I, IIA, IIB,
   IIIA and IV. Failure types contain `ERROR: <message>` with an empty stage;
   omitted rows contain SKIPPED or CANCELLED with an empty stage.

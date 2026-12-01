@@ -14,7 +14,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QColor, QDrag, QFont, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QAbstractButton, QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDockWidget, QFileDialog,
-    QFormLayout, QHeaderView, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
+    QFormLayout, QHeaderView, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSplitter,
     QSizePolicy, QToolBar,
     QStackedWidget, QTabBar, QTabWidget, QTableView, QTableWidget, QTableWidgetItem,
@@ -23,13 +23,14 @@ from PySide6.QtWidgets import (
 
 from .chart import ChartView
 from .engine import (
-    DATATYPES, NODE_LABELS, PATIENT_FIELDS, STATUS_CODES, InvalidValue, MappingProgram,
+    DATATYPES, FIELD_LABELS, MAPPING_FIELDS, NODE_LABELS, PATIENT_FIELDS, STATUS_CODES,
+    Expression, InvalidValue, MappingProgram,
     RowResult, StatusMapping, column_expression, compile_mappings, convert_column,
-    export_frame, is_missing, patient_from_row, read_csv, stage_rows,
+    export_frame, is_missing, patient_from_row, read_csv, row_identifier, stage_rows,
 )
 from .fileio import (
-    read_datatypes, read_results, read_rules, resolve_datatypes, resolve_rules,
-    save_datatypes, save_results, save_rules,
+    read_analysis, read_datatypes, read_results, read_rules, resolve_datatypes, resolve_rules,
+    save_analysis, save_datatypes, save_results, save_rules,
 )
 
 
@@ -383,13 +384,14 @@ class StagingWorker(QThread):
     completed = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, frame, mappings, status_mapping, excluded, parent=None, script=None):
+    def __init__(self, frame, mappings, status_mapping, excluded, parent=None, script=None, id_source=None):
         super().__init__(parent)
         self.frame = frame
         self.mappings = mappings
         self.status_mapping = status_mapping
         self.excluded = excluded
         self.script = script
+        self.id_source = id_source
 
     def run(self):
         try:
@@ -404,7 +406,7 @@ class StagingWorker(QThread):
 
             self.completed.emit(stage_rows(
                 self.frame, self.mappings, self.status_mapping, self.excluded,
-                update, self.isInterruptionRequested, script=self.script,
+                update, self.isInterruptionRequested, script=self.script, id_source=self.id_source,
             ))
         except Exception as exc:
             self.failed.emit(f"{type(exc).__name__}: {exc}")
@@ -445,6 +447,7 @@ class MainWindow(QMainWindow):
         central.hide()
         self.setDockNestingEnabled(True)
         actions = QToolBar("Actions", self)
+        actions.setObjectName("actions_toolbar")
         actions.setMovable(False)
         actions.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
         self.addToolBar(actions)
@@ -468,6 +471,11 @@ class MainWindow(QMainWindow):
         self.export_detailed_action = menu.addAction("Export detailed results…", lambda: self.choose_export(True))
         self.export_button.setEnabled(False)
         self.export_detailed_action.setEnabled(False)
+        file_menu.addSeparator()
+        analysis_menu = file_menu.addMenu("Analysis folder")
+        analysis_menu.addAction("Import folder…", self.choose_analysis_import)
+        self.export_analysis_action = analysis_menu.addAction("Export folder…", self.choose_analysis_export)
+        self.export_analysis_action.setEnabled(False)
         self.import_button.setMenu(file_menu)
         self.file_label = FileLabel("No CSV loaded")
         self.file_label.setObjectName("muted")
@@ -656,7 +664,7 @@ class MainWindow(QMainWindow):
         mapping_toggle.setCheckable(True)
         mapping_toggle.setArrowType(Qt.ArrowType.RightArrow)
         mapping_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        layout.addWidget(mapping_toggle)
+        shortcuts.insertWidget(2, mapping_toggle)
         self.status_options = QWidget()
         option_layout = QFormLayout(self.status_options)
         self.status_combos = {}
@@ -683,18 +691,21 @@ class MainWindow(QMainWindow):
         form.setVerticalSpacing(4)
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-        for name in PATIENT_FIELDS:
+        for name in MAPPING_FIELDS:
             edit = MappingEdit()
+            if name == "id":
+                edit.setPlaceholderText("Default row number · drop an index column")
+                edit.setToolTip("id: select a column by dropping its header here. Original text is preserved.")
             edit.setFont(QFont("Monospace", 10))
             edit.textChanged.connect(self.mapping_changed)
             edit.editingFinished.connect(self.log_mappings)
-            value = QLabel("UNKNOWN")
+            value = QLabel("—" if name == "id" else "UNKNOWN")
             value.setMinimumWidth(52)
             value.setObjectName("muted")
             row = QHBoxLayout()
             row.addWidget(edit, 1)
             row.addWidget(value)
-            label = QLabel(name)
+            label = QLabel(FIELD_LABELS.get(name, name))
             label.setToolTip(name)
             form.addRow(label, row)
             self.editors[name] = edit
@@ -785,7 +796,7 @@ class MainWindow(QMainWindow):
         run_layout.addWidget(self.log, 1)
         self.output_tabs.addTab(run_panel, "Run output")
         self.result_table = QTableWidget(0, 4)
-        self.result_table.setHorizontalHeaderLabels(["Source row", "Outcome", "Stage", "Error"])
+        self.result_table.setHorizontalHeaderLabels(["id", "Outcome", "Stage", "Error"])
         self.result_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.result_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.result_table.horizontalHeader().setStretchLastSection(True)
@@ -813,6 +824,100 @@ class MainWindow(QMainWindow):
                 path += extension
         if path:
             callback(path)
+
+    def choose_analysis_import(self):
+        path = QFileDialog.getExistingDirectory(self, "Import analysis folder")
+        if path:
+            self.load_analysis(path)
+
+    def choose_analysis_export(self):
+        parent = QFileDialog.getExistingDirectory(self, "Choose parent folder for analysis export")
+        if not parent:
+            return
+        name = Path(self.source_path).stem + "_analysis"
+        destination = Path(parent) / name
+        suffix = 2
+        while destination.exists():
+            destination = Path(parent) / f"{name}_{suffix}"
+            suffix += 1
+        self.save_analysis(destination)
+
+    def update_analysis_export(self):
+        self.export_analysis_action.setEnabled(bool(self.source_path and self.results) and not self.worker)
+
+    def analysis_command(self, path):
+        prefix, call = self.file_command("read_analysis", path).rsplit("\n", 1)
+        return prefix + "\nanalysis = " + call + "\nresults = analysis.results"
+
+    def save_analysis(self, path):
+        try:
+            if self.worker:
+                raise ValueError("Wait for staging to finish before exporting an analysis.")
+            if not self.source_path:
+                raise ValueError("Load a source CSV before exporting an analysis.")
+            save_analysis(
+                path, self.raw, self.types, self.mappings(), self.results, self.status_mapping(),
+                self.script_source, hidden_rows=self.proxy.hidden, skip_hidden=self.skip_hidden.isChecked(),
+                results_attached=self.results_attached, selected_position=self.current_position,
+            )
+        except Exception as exc:
+            return self.file_failed("Export analysis folder", exc)
+        self.log_command("Open exported analysis folder", self.analysis_command(path))
+        self.file_report("Exported analysis folder", path)
+        return True
+
+    def load_analysis(self, path):
+        try:
+            if self.worker:
+                raise ValueError("Wait for staging to finish before importing an analysis.")
+            # Parse every file before replacing any of the current session.
+            analysis = read_analysis(path)
+        except Exception as exc:
+            return self.file_failed("Import analysis folder", exc)
+        self.preview_timer.stop()
+        self.pending_types = None
+        self.pending_rules = None
+        self.current_position = None
+        self.raw = analysis.raw
+        self.source_path = str(analysis.source_path)
+        self.types = analysis.datatypes
+        with QSignalBlocker(self.skip_hidden):
+            self.skip_hidden.setChecked(analysis.skip_hidden)
+        with QSignalBlocker(self.table.selectionModel()):
+            self.proxy.set_hidden(set())
+            self.table.sortByColumn(-1, Qt.SortOrder.AscendingOrder)
+            self.model.set_frame(analysis.frame)
+        self.datatype_header.set_columns(self.types)
+        self.script_path = str(Path(path).resolve() / "mapping_rules.py") if analysis.rules.source else None
+        self.apply_rules(analysis.rules)
+        self.proxy.set_hidden(analysis.hidden_rows)
+        self.update_counts()
+        self.file_label.setText(analysis.source_path.name)
+        self.file_label.setToolTip(str(analysis.source_path))
+        self.stage_button.setEnabled(bool(len(self.raw)))
+        self.results_attached = analysis.results_attached
+        self.run_command = self.analysis_command(path)
+        self.log_command("Import analysis folder", self.run_command)
+        self.display_results(analysis.results)
+        self.export_button.setEnabled(bool(self.results))
+        self.export_detailed_action.setEnabled(bool(self.results))
+        self.progress_bar.setValue(100 if self.results else 0)
+        position = analysis.selected_position
+        if position is None and self.results_attached and self.results:
+            position = self.results[0].position
+        if position is not None:
+            self.current_position = position
+            index = self.proxy.mapFromSource(self.model.index(position, 0))
+            if index.isValid():
+                self.table.selectRow(index.row())
+            self.preview()
+        if self.results:
+            self.show_row_result(position if self.results_attached and position is not None
+                                 else self.results[0].position)
+        self.panes[2].show()
+        self.output_tabs.setCurrentIndex(0)
+        self.file_report("Imported analysis folder", path, analysis.warnings)
+        return True
 
     def file_command(self, name, path, arguments=""):
         return ("import sys\n"
@@ -871,10 +976,12 @@ class MainWindow(QMainWindow):
         for name, editor in self.editors.items():
             with QSignalBlocker(editor):
                 editor.setText(mappings.get(name, ""))
-            editor.setReadOnly(bool(self.script_source))
-            editor.setVisible(not self.script_source)
-            editor.setAcceptDrops(not self.script_source)
-            editor.setPlaceholderText("Defined by Python script" if self.script_source else
+            scripted = bool(self.script_source) and name != "id"
+            editor.setReadOnly(scripted)
+            editor.setVisible(not scripted)
+            editor.setAcceptDrops(not scripted)
+            editor.setPlaceholderText("Default row number · drop an index column" if name == "id" else
+                                      "Defined by Python script" if self.script_source else
                                       "Default UNKNOWN · drop a column or enter Python")
         for name, combo in self.status_combos.items():
             with QSignalBlocker(combo):
@@ -941,10 +1048,28 @@ class MainWindow(QMainWindow):
         sequential = [r.position for r in imported.results] == list(range(len(imported.results)))
         self.results_attached = bool(self.source_path and in_range and
                                      (imported.has_source_rows or sequential and len(imported.results) == len(self.raw)))
+        if self.source_path and imported.has_ids:
+            self.results_attached = False
+            try:
+                expression = self.id_expression()
+                source_ids = [row_identifier(self.raw.iloc[i], expression, i) for i in range(len(self.raw))]
+                positions = {value: i for i, value in enumerate(source_ids)}
+                result_ids = [result.row_id for result in imported.results]
+                if (len(positions) == len(source_ids) and len(set(result_ids)) == len(result_ids)
+                        and all(value in positions for value in result_ids)):
+                    for result in imported.results:
+                        result.position = positions[result.row_id]
+                    self.results_attached = True
+            except Exception as exc:
+                imported.warnings.append(f"Could not match IDs using the current id mapping: {exc}")
         if self.source_path and not self.results_attached:
             imported.warnings.append("Results are shown separately: source row identities/count do not match the current CSV.")
         prefix, call = command.rsplit("\n", 1)
         self.run_command = prefix + "\nresults = " + call + ".results"
+        if self.results_attached and imported.has_ids:
+            self.run_command += (f"\nsource_positions = {[result.position for result in imported.results]!r}\n"
+                                 "for result, position in zip(results, source_positions):\n"
+                                 "    result.position = position")
         self.display_results(imported.results)
         if self.results:
             position = (self.current_position if self.results_attached and self.current_position in self.result_lookup
@@ -986,7 +1111,7 @@ class MainWindow(QMainWindow):
         if self.script_source is not None:
             command += f"\nscript_source = {self.script_source!r}"
         if stage:
-            command += "\nresults = stage_rows(frame, mappings, status_mapping, excluded" + (
+            command += "\nresults = stage_rows(frame, mappings, status_mapping, excluded, id_source=raw" + (
                 ", script=script_source)" if self.script_source is not None else ")")
         return command
 
@@ -1069,11 +1194,12 @@ class MainWindow(QMainWindow):
         self.script_path = None
         self.script_button.hide()
         self.mapping_hint.setText("Drop a column onto a field. Edit the same expression for advanced rules.")
-        for editor in self.editors.values():
+        for name, editor in self.editors.items():
             editor.show()
             editor.setReadOnly(False)
             editor.setAcceptDrops(True)
-            editor.setPlaceholderText("Default UNKNOWN · drop a column or enter Python")
+            editor.setPlaceholderText("Default row number · drop an index column" if name == "id" else
+                                      "Default UNKNOWN · drop a column or enter Python")
             editor.clear()
         self.mapping_changed()
         self.log_mappings()
@@ -1103,6 +1229,7 @@ class MainWindow(QMainWindow):
             self.row_error.setPlainText("Run Auto-stage to generate a result for this row.")
             self.detail_stack.setCurrentIndex(1)
             self.details.clear()
+            self.update_analysis_export()
 
     def hide_selected(self):
         positions = {self.proxy.mapToSource(i).row() for i in self.table.selectionModel().selectedRows()}
@@ -1133,6 +1260,11 @@ class MainWindow(QMainWindow):
     def preview(self):
         columns = self.model.frame.columns
         compiled, errors = compile_mappings(self.mappings(), columns) if self.source_path else ({}, {})
+        id_expression = None
+        try:
+            id_expression = self.id_expression()
+        except (ValueError, SyntaxError) as exc:
+            errors["id"] = str(exc)
         program = None
         if self.script_source and self.current_position is not None:
             try:
@@ -1144,9 +1276,10 @@ class MainWindow(QMainWindow):
             editor.style().unpolish(editor)
             editor.style().polish(editor)
             if name in errors:
-                editor.setToolTip(errors[name])
+                editor.setToolTip(f"{name}: {errors[name]}")
             else:
-                editor.setToolTip(editor.text() or "No mapping: defaults to status.UNKNOWN")
+                editor.setToolTip(f"{name}: " + (editor.text() or
+                    ("No mapping: defaults to row number" if name == "id" else "No mapping: defaults to status.UNKNOWN")))
         if self.current_position is None or self.current_position >= len(self.model.frame):
             for name, badge in self.previews.items():
                 badge.setText("ERROR" if name in errors else "—")
@@ -1156,6 +1289,16 @@ class MainWindow(QMainWindow):
                                if program else patient_from_row(
                                    self.model.frame.iloc[self.current_position], compiled, self.status_mapping()))
         for name, badge in self.previews.items():
+            if name == "id":
+                try:
+                    value = row_identifier(self.raw.iloc[self.current_position], id_expression, self.current_position)
+                    badge.setText("ERROR" if "id" in errors else value)
+                    badge.setToolTip(errors.get("id", value))
+                except Exception as exc:
+                    badge.setText("ERROR")
+                    badge.setToolTip(str(exc))
+                    row_errors.append(f"id: {exc}")
+                continue
             error = errors.get("script") or errors.get(name) or next(
                 (e for e in row_errors if e.startswith((name + ":", "map_patient:", "Unknown Patient field"))), "")
             badge.setText("ERROR" if error else str(getattr(patient, name)))
@@ -1163,6 +1306,10 @@ class MainWindow(QMainWindow):
         count = len(errors) + len(row_errors)
         self.preview_note.setText(f"Preview · source row {self.current_position + 1}" +
                                  (f" · {count} mapping error(s)" if count else ""))
+
+    def id_expression(self):
+        source = self.editors["id"].text().strip()
+        return Expression(source, tuple(self.raw.columns)) if source else None
 
     def show_row_result(self, position):
         result = self.result_lookup.get(position)
@@ -1174,9 +1321,9 @@ class MainWindow(QMainWindow):
         has_chart = (result.outcome == "OK" and result.nodes and
                      all(value is not None for value in result.nodes) and result.terminal)
         self.selection_title.setText(
-            f"Source row {position + 1} · {result.stage_type or 'Unknown type'} Stage {result.stage_number or 'unknown'}" +
+            f"{self.result_identity(result)} · {result.stage_type or 'Unknown type'} Stage {result.stage_number or 'unknown'}" +
             (" · pink = actual path" if has_chart else "")
-            if result.outcome == "OK" else f"Source row {position + 1} · {result.outcome}")
+            if result.outcome == "OK" else f"{self.result_identity(result)} · {result.outcome}")
         if has_chart:
             self.chart.show_result(result)
             self.detail_stack.setCurrentIndex(0)
@@ -1191,13 +1338,17 @@ class MainWindow(QMainWindow):
                                                  for i in result.visited), ""]
         if result.patient:
             lines += ["PATIENT FIELDS"]
-            lines += [f"{name}: {getattr(result.patient, name)} ({getattr(result.patient, name)()})"
+            lines += [f"{FIELD_LABELS[name]}: {getattr(result.patient, name)} ({getattr(result.patient, name)()})"
                       for name in PATIENT_FIELDS]
         if result.nodes:
             lines += ["", "ALL NODE VALUES (* visited)"]
             lines += [f"{'*' if i in result.visited else ' '} n{i}: {int(value) if value is not None else 'UNKNOWN'} · {NODE_LABELS[i - 1]}"
                       for i, value in enumerate(result.nodes, 1)]
         self.details.setPlainText("\n".join(lines))
+
+    @staticmethod
+    def result_identity(result):
+        return f"id {result.row_id} · Source row {result.position + 1}" if result.id is not None else f"Source row {result.position + 1}"
 
     def result_selected(self, row, column):
         if not 0 <= row < len(self.results):
@@ -1225,7 +1376,8 @@ class MainWindow(QMainWindow):
         self.log_command("Auto-stage", self.run_command)
         self.output_tabs.setCurrentIndex(1)
         self.worker = StagingWorker(self.model.frame.copy(deep=True), self.mappings(),
-                                    self.status_mapping(), excluded, self, script=self.script_source)
+                                    self.status_mapping(), excluded, self, script=self.script_source,
+                                    id_source=self.raw.copy(deep=True))
         self.worker.progress.connect(self.update_progress)
         self.worker.completed.connect(self.staging_complete)
         self.worker.failed.connect(self.staging_failed)
@@ -1240,6 +1392,7 @@ class MainWindow(QMainWindow):
         self.cancel_button.setEnabled(running)
         self.export_button.setEnabled(not running and bool(self.results))
         self.export_detailed_action.setEnabled(not running and bool(self.results))
+        self.update_analysis_export()
 
     def update_progress(self, done, total):
         self.progress_bar.setValue(int(100 * done / max(total, 1)))
@@ -1259,7 +1412,7 @@ class MainWindow(QMainWindow):
             setup = self.run_command.rsplit("\nresults =", 1)[0]
             self.run_command = setup + (
                 f"\ncancellation = (i >= {cutoff} for i in range(len(frame)) if i not in excluded)\n"
-                "results = stage_rows(frame, mappings, status_mapping, excluded, cancelled=lambda: next(cancellation)" +
+                "results = stage_rows(frame, mappings, status_mapping, excluded, id_source=raw, cancelled=lambda: next(cancellation)" +
                 (", script=script_source)" if self.script_source is not None else ")")
             )
             self.log_command("Replay cancelled run", self.run_command)
@@ -1272,6 +1425,7 @@ class MainWindow(QMainWindow):
 
     def display_results(self, results):
         self.results = results
+        self.update_analysis_export()
         self.result_lookup = {result.position: result for result in results}
         self.model.set_results(results if self.results_attached else [])
         counts = {outcome: sum(r.outcome == outcome for r in results)
@@ -1284,7 +1438,7 @@ class MainWindow(QMainWindow):
         self.result_table.setRowCount(len(results))
         for i, result in enumerate(results):
             stage = f"{result.stage_type} {result.stage_number}".strip()
-            for j, text in enumerate((str(result.position + 1), result.outcome, stage, result.error)):
+            for j, text in enumerate((result.row_id, result.outcome, stage, result.error)):
                 item = QTableWidgetItem(text)
                 item.setToolTip(text)
                 self.result_table.setItem(i, j, item)
@@ -1330,6 +1484,15 @@ class MainWindow(QMainWindow):
         return True
 
     def closeEvent(self, event):
+        if not self.close_pending:
+            answer = QMessageBox.question(
+                self, "Exit MCC Staging Workbench?", "Are you sure you want to exit the app?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
         if self.worker and self.worker.isRunning():
             self.close_pending = True
             self.cancel_staging()

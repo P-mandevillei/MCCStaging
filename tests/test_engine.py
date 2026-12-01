@@ -308,7 +308,8 @@ def has_dist_met(row):
         frame, mappings = self.frame_and_mappings()
         results = stage_rows(frame, mappings, excluded={1})
         simple = export_frame(results)
-        self.assertEqual(list(simple.columns), ["stage_type", "stage_number"])
+        self.assertEqual(list(simple.columns), ["id", "stage_type", "stage_number"])
+        self.assertEqual(simple.id.tolist(), ["1", "2", "3", "4"])
         self.assertEqual(len(simple), len(frame))
         self.assertEqual(simple.iloc[1].stage_type, "SKIPPED")
         self.assertTrue(simple.iloc[3].stage_type.startswith("ERROR:"))
@@ -323,6 +324,18 @@ def has_dist_met(row):
             detailed.to_csv(path, index=False)
             restored = pd.read_csv(path)
             self.assertEqual(restored.error.iloc[3], results[3].error)
+
+    def test_ids_preserve_original_text_and_do_not_become_patient_fields(self):
+        frame, mappings = self.frame_and_mappings()
+        raw = frame.copy()
+        raw["record"] = ["001", "patient-B", None, "004"]
+        frame["record"] = [1, 2, 3, 4]
+        mappings["id"] = column_expression("record")
+        results = stage_rows(frame, mappings, excluded={1}, id_source=raw)
+        self.assertEqual([r.row_id for r in results], ["001", "patient-B", "3", "004"])
+        self.assertEqual(results[1].outcome, "SKIPPED")
+        self.assertNotIn("id", PATIENT_FIELDS)
+        self.assertEqual(export_frame(results).id.tolist(), ["001", "patient-B", "3", "004"])
 
     def test_cancellation_marks_unprocessed_rows(self):
         frame, mappings = self.frame_and_mappings()

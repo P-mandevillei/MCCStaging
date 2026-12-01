@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 HAS_QT = importlib.util.find_spec("PySide6") is not None
@@ -16,7 +16,7 @@ if HAS_QT:
     from PySide6.QtCore import QPoint, QPointF, Qt
     from PySide6.QtGui import QColor, QDropEvent, QPalette, QStandardItemModel
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QAbstractItemView, QDockWidget, QTableView, QVBoxLayout, QWidget
+    from PySide6.QtWidgets import QApplication, QAbstractItemView, QDockWidget, QLabel, QMessageBox, QPushButton, QTableView, QToolButton, QVBoxLayout, QWidget
     from mcc_ui.chart import ChartView, EDGES, NODE_RECTS, TERMINALS
     from mcc_ui.engine import decision_trace, export_frame, stage_rows
     from mcc_ui.window import ColumnSearch, DatatypeHeader, MainWindow, MappingEdit, column_mime
@@ -227,6 +227,9 @@ class WorkbenchTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        confirmation = patch("mcc_ui.window.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes)
+        self.exit_confirmation = confirmation.start()
+        self.addCleanup(confirmation.stop)
         self.window = MainWindow()
         self.window.show()
         self.app.processEvents()
@@ -252,6 +255,34 @@ class WorkbenchTests(unittest.TestCase):
         self.window.match_names()
         self.app.processEvents()
 
+    def test_exit_confirmation_can_keep_the_app_open(self):
+        self.exit_confirmation.return_value = QMessageBox.StandardButton.No
+        self.assertFalse(self.window.close())
+        self.assertTrue(self.window.isVisible())
+        self.assertFalse(self.window.close_pending)
+        self.assertEqual(self.exit_confirmation.call_args.args[-1], QMessageBox.StandardButton.No)
+        self.exit_confirmation.return_value = QMessageBox.StandardButton.Yes
+        self.assertTrue(self.window.close())
+        self.assertFalse(self.window.isVisible())
+
+    def test_confirmed_exit_waits_for_worker_without_prompting_twice(self):
+        worker = Mock()
+        worker.isRunning.return_value = True
+        self.window.worker = worker
+        with patch.object(self.window, "cancel_staging") as cancel:
+            self.exit_confirmation.return_value = QMessageBox.StandardButton.No
+            self.assertFalse(self.window.close())
+            cancel.assert_not_called()
+            self.assertFalse(self.window.close_pending)
+            self.exit_confirmation.reset_mock()
+            self.exit_confirmation.return_value = QMessageBox.StandardButton.Yes
+            self.assertFalse(self.window.close())
+            cancel.assert_called_once_with()
+            self.assertTrue(self.window.close_pending)
+            self.window.worker_finished()
+        self.assertFalse(self.window.isVisible())
+        self.exit_confirmation.assert_called_once()
+
     def test_column_drop_uses_advanced_expression(self):
         editor = MappingEdit()
         mime = column_mime("tumor's size")
@@ -261,6 +292,150 @@ class WorkbenchTests(unittest.TestCase):
         editor.dropEvent(event)
         self.assertEqual(editor.text(), 'col["tumor\'s size"]')
         self.assertTrue(event.isAccepted())
+
+    def test_readable_labels_keep_internal_names_in_hover_and_controls_share_row(self):
+        from mcc_ui.engine import FIELD_LABELS, PATIENT_FIELDS
+        labels = {label.toolTip(): label.text() for label in self.window.right.findChildren(QLabel)
+                  if label.toolTip() in PATIENT_FIELDS}
+        self.assertEqual(labels, FIELD_LABELS)
+        buttons = {button.text(): button for kind in (QPushButton, QToolButton)
+                   for button in self.window.right.findChildren(kind)}
+        y = [buttons[name].geometry().center().y()
+             for name in ("Match columns", "Clear mappings", "Boolean / missing-value mapping")]
+        self.assertLessEqual(max(y) - min(y), 1)
+
+    def test_index_mapping_staging_and_reordered_import_match_selected_source_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.csv"
+            source.write_text("record,primary_size,has_known_primary\n001,1,true\n002,3,true\n003,1,true\n", encoding="utf-8")
+            self.assertTrue(self.window.load_csv(source))
+            self.window.match_names()
+            self.window.editors["id"].setText("col['record']")
+            self.window.preview()
+            self.assertEqual(self.window.previews["id"].text(), "001")
+            self.window.table.sortByColumn(1, Qt.SortOrder.DescendingOrder)
+            self.window.table.selectRow(0)
+            self.window.start_staging()
+            self.wait_for_worker()
+            self.assertIn("id 003", self.window.selection_title.text())
+            replay = {}
+            exec(self.window.run_command, replay)
+            self.assertEqual([r.row_id for r in replay["results"]], ["001", "002", "003"])
+            imported = root / "import.csv"
+            imported.write_text("id,stage_type,stage_number\n003,Clinical,IV\n001,Clinical,I\n", encoding="utf-8")
+            self.assertTrue(self.window.load_results(imported))
+            self.assertTrue(self.window.results_attached)
+            self.assertEqual([r.position for r in self.window.results], [2, 0])
+            self.window.result_selected(0, 0)
+            self.assertEqual(self.window.current_position, 2)
+            self.assertIn("id 003", self.window.selection_title.text())
+            self.window.result_selected(1, 0)
+            self.assertEqual(self.window.current_position, 0)
+            self.assertIn("id 001", self.window.selection_title.text())
+            self.assertEqual(self.window.result_table.item(0, 0).text(), "003")
+            exported = root / "export.csv"
+            self.assertTrue(self.window.save_export(exported, True))
+            before = exported.read_bytes()
+            exec(self.window.last_command, {})
+            self.assertEqual(exported.read_bytes(), before)
+            imported.write_text("stage_type,stage_number\nClinical,I\nClinical,IIA\nClinical,I\n", encoding="utf-8")
+            self.assertTrue(self.window.load_results(imported))
+            self.assertEqual([r.row_id for r in self.window.results], ["1", "2", "3"])
+            self.window.result_selected(1, 0)
+            self.assertEqual(self.window.current_position, 1)
+
+    def test_duplicate_imported_ids_do_not_attach_to_source_rows(self):
+        self.load_sample()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "duplicate.csv"
+            path.write_text("id,stage_type\n1,Clinical\n1,Clinical\n", encoding="utf-8")
+            self.assertTrue(self.window.load_results(path))
+            self.assertFalse(self.window.results_attached)
+
+    def test_analysis_folder_restores_settings_results_and_can_rerun_after_moving(self):
+        self.assertFalse(self.window.export_analysis_action.isEnabled())
+        menus = [action.menu() for action in self.window.import_button.menu().actions() if action.menu()]
+        self.assertIn("Analysis folder", [menu.title() for menu in menus])
+        self.load_sample()
+        self.window.change_type("primary_size", "Number")
+        self.window.editors["id"].setText("col['primary_size']")  # Duplicate IDs retain explicit source rows.
+        self.window.set_hidden({1, 3})
+        self.window.skip_hidden.setChecked(False)
+        self.window.status_combos["missing"].setCurrentIndex(3)
+        self.window.table.selectRow(1)  # Visible source row 3.
+        self.window.start_staging()
+        self.wait_for_worker()
+        self.assertTrue(self.window.export_analysis_action.isEnabled())
+        expected_raw = self.window.raw.copy()
+        expected_types = dict(self.window.types)
+        expected_mappings = self.window.mappings()
+        expected_results = export_frame(self.window.results, True)
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory) / "analysis"
+            self.assertTrue(self.window.save_analysis(folder))
+            moved = Path(directory) / "moved analysis"
+            folder.rename(moved)
+            replacement = Path(directory) / "other.csv"
+            replacement.write_text("unrelated\n1\n", encoding="utf-8")
+            self.window.clear_mappings()
+            self.window.skip_hidden.setChecked(True)
+            self.assertTrue(self.window.load_csv(replacement))
+            self.assertTrue(self.window.load_analysis(moved))
+            pd.testing.assert_frame_equal(self.window.raw, expected_raw)
+            self.assertEqual(self.window.types, expected_types)
+            self.assertEqual(self.window.mappings(), expected_mappings)
+            self.assertEqual(self.window.proxy.hidden, {1, 3})
+            self.assertFalse(self.window.skip_hidden.isChecked())
+            self.assertEqual(self.window.status_mapping().missing, -2)
+            self.assertEqual(self.window.current_position, 2)
+            self.assertTrue(self.window.results_attached)
+            self.assertEqual(self.window.source_path, str(moved.resolve() / "source.csv"))
+            pd.testing.assert_frame_equal(export_frame(self.window.results, True), expected_results)
+            replay = {}
+            exec(self.window.run_command, replay)
+            pd.testing.assert_frame_equal(export_frame(replay["results"], True), expected_results)
+            self.window.start_staging()
+            self.wait_for_worker()
+            pd.testing.assert_frame_equal(export_frame(self.window.results, True), expected_results)
+            self.window.editors["primary_size"].setText("2")
+            self.assertFalse(self.window.export_analysis_action.isEnabled())
+
+    def test_invalid_analysis_folder_preserves_current_session(self):
+        self.load_sample()
+        self.window.start_staging()
+        self.wait_for_worker()
+        original_raw = self.window.raw
+        original_results = self.window.results
+        original_types = dict(self.window.types)
+        original_mappings = self.window.mappings()
+        original_source = self.window.source_path
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory) / "analysis"
+            self.assertTrue(self.window.save_analysis(folder))
+            (folder / "mapping_rules.py").write_text("invalid python !", encoding="utf-8")
+            self.assertFalse(self.window.load_analysis(folder))
+        self.assertIs(self.window.raw, original_raw)
+        self.assertIs(self.window.results, original_results)
+        self.assertEqual(self.window.types, original_types)
+        self.assertEqual(self.window.mappings(), original_mappings)
+        self.assertEqual(self.window.source_path, original_source)
+        self.assertTrue(self.window.export_analysis_action.isEnabled())
+
+    def test_analysis_keeps_selection_on_a_source_row_without_an_imported_result(self):
+        self.load_sample()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sparse = root / "sparse.csv"
+            sparse.write_text("source_row,stage_type,stage_number\n2,Clinical,I\n", encoding="utf-8")
+            self.assertTrue(self.window.load_results(sparse))
+            self.window.table.selectRow(0)
+            folder = root / "analysis"
+            self.assertTrue(self.window.save_analysis(folder))
+            self.assertTrue(self.window.load_analysis(folder))
+            self.assertEqual(self.window.current_position, 0)
+            self.assertIn("Source row 1", self.window.selection_title.text())
+            self.assertIn("not staged", self.window.selection_title.text())
 
     def test_profiles_before_source_csv_and_advanced_script_round_trip(self):
         from mcc_ui.fileio import read_datatypes, read_rules
@@ -519,7 +694,7 @@ class WorkbenchTests(unittest.TestCase):
             full = Path(directory) / "full.csv"
             self.assertTrue(self.window.save_export(str(simple)))
             self.assertTrue(self.window.save_export(str(full), True))
-            self.assertEqual(pd.read_csv(simple).shape, (5, 2))
+            self.assertEqual(pd.read_csv(simple).shape, (5, 3))
             self.assertEqual(pd.read_csv(full).outcome.iloc[3], "ERROR")
         self.window.editors["primary_size"].setText("2")
         self.assertFalse(self.window.export_button.isEnabled())
