@@ -9,7 +9,7 @@ wheels/
 .venv
 
 data/
-mcc_analysis.ipynb
+*.ipynb
 packaging_notes.md
 
 dist/*
