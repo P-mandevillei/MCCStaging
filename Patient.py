@@ -142,9 +142,9 @@ class Patient:
       problems.append(f"""A patient's primary site should never be NA.
   -- has_known_primary = {str(self.has_known_primary)} | expected: YES or NO or UNKNOWN
   """)
-    if (self.has_known_primary.is_no() or self.has_known_primary.is_unknown()) and (not self.primary_size.is_na()):
+    if (self.has_known_primary.is_no() or self.has_known_primary.is_unknown()) and (not (self.primary_size.is_na() or self.primary_size.is_unknown())):
       res = False
-      problems.append(f"""If unknown primary, primary size should not be UNKNOWN or NA.
+      problems.append(f"""If unknown primary, primary size should be UNKNOWN or NA.
   -- has_known_primary = {str(self.has_known_primary)} | expected: NO or UNKNOWN
   -- primary_size = {str(self.primary_size)} | expected: UNKNOWN or NA
   """)
