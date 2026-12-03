@@ -27,7 +27,7 @@ class Stage:
       return 1
     if self.__stage == "IIA" or self.__stage == "IIB":
       return 2
-    if self.__stage == "III":
+    if self.__stage == "III" or self.__stage == "IIIA" or self.__stage == "IIIB":
       return 3
     if self.__stage == "IV":
       return 4
